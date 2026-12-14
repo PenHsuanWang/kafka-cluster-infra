@@ -50,6 +50,7 @@ SHELL_SCRIPTS=(
     stress-test/run_stress_test.sh
     tests/run_static.sh
     tests/unit/run_unit_tests.sh
+    tests/unit/run_review_fix_tests.sh
     tests/integration/run_integration_tests.sh
 )
 

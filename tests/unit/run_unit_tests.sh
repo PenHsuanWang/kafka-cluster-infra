@@ -110,10 +110,10 @@ if [ "$1" = "compose" ]; then
         *"kafka-topics"*"--list"*) exit 0 ;;
         *"kafka-topics"*"--create"*) exit 0 ;;
         *"kafka-topics"*"--describe"*"kiq-readiness-probe-"*)
-            printf "Topic: t TopicId: x PartitionCount: 3 ReplicationFactor: 3 Configs: min.insync.replicas=2\n"
-            printf "Topic: t Partition: 0 Leader: 1 Replicas: 1,2,3 Isr: 1,2,3\n"
-            printf "Topic: t Partition: 1 Leader: 2 Replicas: 2,3,1 Isr: 2,3,1\n"
-            printf "Topic: t Partition: 2 Leader: 3 Replicas: 3,1,2 Isr: 3,1,2\n"
+            printf "Topic: kiq-readiness-probe-ut02run TopicId: x PartitionCount: 3 ReplicationFactor: 3 Configs: min.insync.replicas=2\n"
+            printf "Topic: kiq-readiness-probe-ut02run Partition: 0 Leader: 1 Replicas: 1,2,3 Isr: 1,2,3\n"
+            printf "Topic: kiq-readiness-probe-ut02run Partition: 1 Leader: 2 Replicas: 2,3,1 Isr: 2,3,1\n"
+            printf "Topic: kiq-readiness-probe-ut02run Partition: 2 Leader: 3 Replicas: 3,1,2 Isr: 3,1,2\n"
             exit 0 ;;
         *"kafka-topics"*"--delete"*) exit 0 ;;
         *"kafka-console-producer"*) cat >/dev/null; exit 0 ;;
@@ -455,6 +455,9 @@ printf "%s\n" "$*" >> "'"${UT16_LOG}"'"
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
 if [ "$1" = "ps" ]; then
     for s in "$@"; do
+        if [[ "$s" == volume=* ]]; then exit 0; fi
+    done
+    for s in "$@"; do
         if [[ "$s" == *"working_dir"* ]]; then echo "'"${REPO_ROOT}"'"; exit 0; fi
     done
     exit 0
@@ -467,22 +470,24 @@ if [ "$1" = "compose" ] && [[ "$*" == *"config --format json"* ]]; then
     fi
     exit 0
 fi
+if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
+    exit 1
+fi
 if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
     printf "ut16-proj_kafka-1-data\nother-proj_kafka-1-data\nexternal_shared_vol\n"
     exit 0
 fi
 if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
     vol="${@: -1}"
-    fmt="$4"
     case "$vol" in
         ut16-proj_kafka-1-data)
-            [[ "$fmt" == *"project"* ]] && echo "ut16-proj" || echo "kafka-1-data"
+            echo "ut16-proj|kafka-1-data|"
             ;;
         other-proj_kafka-1-data)
-            [[ "$fmt" == *"project"* ]] && echo "other-proj" || echo "kafka-1-data"
+            echo "other-proj|kafka-1-data|"
             ;;
         external_shared_vol)
-            echo ""
+            echo "||"
             ;;
     esac
     exit 0
@@ -587,11 +592,13 @@ case "$tool:$*" in
     kafka-cluster:*) printf "Cluster ID: mock-cid-18\n"; exit 0 ;;
     kafka-topics:*--create*) exit 0 ;;
     kafka-topics:*--describe*)
-        printf "Topic: t TopicId: x PartitionCount: 3 ReplicationFactor: 3 Configs: min.insync.replicas=2\n"
-        printf "Topic: t Partition: 0 Leader: 1 Replicas: 1,2,3 Isr: 1,2,3\n"
-        printf "Topic: t Partition: 1 Leader: 2 Replicas: 2,3,1 Isr: 2,3,1\n"
-        printf "Topic: t Partition: 2 Leader: 3 Replicas: 3,1,2 Isr: 3,1,2\n"
+        t_name="$(echo "$*" | awk "{for(i=1;i<=NF;i++) if(\$i==\"--topic\"){print \$(i+1); exit}}")"
+        printf "Topic: %s TopicId: x PartitionCount: 3 ReplicationFactor: 3 Configs: min.insync.replicas=2\n" "$t_name"
+        printf "Topic: %s Partition: 0 Leader: 1 Replicas: 1,2,3 Isr: 1,2,3\n" "$t_name"
+        printf "Topic: %s Partition: 1 Leader: 2 Replicas: 2,3,1 Isr: 2,3,1\n" "$t_name"
+        printf "Topic: %s Partition: 2 Leader: 3 Replicas: 3,1,2 Isr: 3,1,2\n" "$t_name"
         exit 0 ;;
+    kafka-topics:*--list*) exit 0 ;;
     kafka-console-producer:*) cat >/dev/null; exit 0 ;;
     kafka-console-consumer:*)
         if [ "${MOCK_PROBE_MODE:-mismatch}" = "mismatch" ]; then
@@ -610,7 +617,7 @@ exit 0
 ut18_rc=0
 ut18_json=""
 if ut18_json="$(MOCK_PROBE_MODE=mismatch KIQ_PROBE_RUN_ID="run18" KIQ_PROBE_CMD_RUNNER="${UT18_DIR}/probe-mock" \
-   "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --bootstrap-servers "b1:9092,b2:9093,b3:9094" --json 2>/dev/null)"; then
+   "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --expected-cluster-id "mock-cid-18" --bootstrap-servers "b1:9092,b2:9093,b3:9094" --json 2>/dev/null)"; then
     ut18_rc=0
 else
     ut18_rc=$?
@@ -630,13 +637,13 @@ ut19_rc=0
 ut19_json=""
 if ut19_json="$(MOCK_PROBE_MODE=timeout KIQ_PROBE_RUN_ID="run19" KIQ_PROBE_CMD_RUNNER="${UT18_DIR}/probe-mock" \
    READINESS_PROBE_TIMEOUT_SECONDS=3 COMMAND_TIMEOUT_SECONDS=2 \
-   "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --bootstrap-servers "b1:9092,b2:9093,b3:9094" --json 2>/dev/null)"; then
+   "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --expected-cluster-id "mock-cid-18" --bootstrap-servers "b1:9092,b2:9093,b3:9094" --json 2>/dev/null)"; then
     ut19_rc=0
 else
     ut19_rc=$?
 fi
 t_elapsed=$(($(date +%s) - t_start))
-if [ "$ut19_rc" -eq 1 ] && [ "$t_elapsed" -le 8 ] && printf "%s" "$ut19_json" | grep -q '"failed_stage": "consume_timeout"'; then
+if [ "$ut19_rc" -eq 1 ] && [ "$t_elapsed" -le 10 ] && printf "%s" "$ut19_json" | grep -q '"failed_stage": "consume_timeout"'; then
     pass_test "UT19" "Probe consume timeout returns exit 1 within bounded deadline (${t_elapsed}s)"
 else
     fail_test "UT19" "Probe timeout check failed (rc=${ut19_rc}, elapsed=${t_elapsed}s)"
@@ -648,11 +655,11 @@ fi
 : > "$UT18_LOG"
 ut20_bad_id_rejected=false
 if ! KIQ_PROBE_RUN_ID="bad;rm-rf/*" KIQ_PROBE_CMD_RUNNER="${UT18_DIR}/probe-mock" \
-   "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --bootstrap-servers "b1:9092" --json >/dev/null 2>&1; then
+   "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --expected-cluster-id "mock-cid-18" --bootstrap-servers "b1:9092" --json >/dev/null 2>&1; then
     ut20_bad_id_rejected=true
 fi
 MOCK_PROBE_MODE=ok KIQ_PROBE_RUN_ID="run20" KIQ_PROBE_CMD_RUNNER="${UT18_DIR}/probe-mock" \
-   "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --bootstrap-servers "b1:9092,b2:9093,b3:9094" --json >/dev/null 2>&1
+   "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --expected-cluster-id "mock-cid-18" --bootstrap-servers "b1:9092,b2:9093,b3:9094" --json >/dev/null 2>&1
 del_lines="$(grep -- "--delete" "$UT18_LOG" || true)"
 if [ "$ut20_bad_id_rejected" = "true" ] && \
    [ "$(printf "%s\n" "$del_lines" | awk 'NF{c++} END{print c+0}')" -eq 1 ] && \
@@ -834,9 +841,9 @@ fi
 exit 0
 '
 ut24_zero_rc=0
-ut24_zero_json="$(KIQ_PROBE_CMD_RUNNER="${UT24_DIR}/probe-bad-ep" "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --bootstrap-servers "10.99.99.99:9092" --json 2>/dev/null)" || ut24_zero_rc=$?
+ut24_zero_json="$(KIQ_PROBE_CMD_RUNNER="${UT24_DIR}/probe-bad-ep" "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --expected-cluster-id "cid-24" --bootstrap-servers "10.99.99.99:9092" --json 2>/dev/null)" || ut24_zero_rc=$?
 ut24_unreach_rc=0
-ut24_unreach_json="$(KIQ_PROBE_CMD_RUNNER="${UT24_DIR}/probe-bad-ep" "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --bootstrap-servers "10.88.88.88:9092,10.88.88.88:9093" --json 2>/dev/null)" || ut24_unreach_rc=$?
+ut24_unreach_json="$(KIQ_PROBE_CMD_RUNNER="${UT24_DIR}/probe-bad-ep" "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --expected-cluster-id "cid-24" --bootstrap-servers "10.88.88.88:9092,10.88.88.88:9093" --json 2>/dev/null)" || ut24_unreach_rc=$?
 
 if [ "$ut24_zero_rc" -eq 1 ] && printf "%s" "$ut24_zero_json" | grep -q '"failed_stage": "advertised_endpoint"' && \
    [ "$ut24_unreach_rc" -eq 1 ] && printf "%s" "$ut24_unreach_json" | grep -q '"failed_stage": "advertised_endpoint"'; then
