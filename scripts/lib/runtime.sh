@@ -1191,21 +1191,21 @@ kiq_verify_project_identity() {
         fi
     done <<< "$existing_rows"
 
-    # Cross-mode persistent volume guard (detects collisions even after `down` removed containers) (WP02.3, KU08)
+    # Cross-mode persistent volume guard (detects collisions even after `down` removed containers) (WP02.3, KU08, R03)
+    # Fail closed on volume enumeration errors in BOTH standard and strict modes.
     local all_vols=""
-    if all_vols="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume ls --format '{{.Name}}' 2>/dev/null)"; then
-        local fkey fvol
-        for fkey in ${KIQ_FOREIGN_VOLUME_KEYS:-}; do
-            fvol="${COMPOSE_PROJECT_NAME}_${fkey}"
-            if printf "%s\n" "$all_vols" | awk -v v="$fvol" '$0 == v {found=1; exit} END {exit found ? 0 : 1}'; then
-                kiq_log_err "Cross-mode volume collision: project '${COMPOSE_PROJECT_NAME}' has foreign-mode volume '${fvol}' incompatible with KAFKA_RUNTIME='${KAFKA_RUNTIME:-zookeeper}'"
-                return 1
-            fi
-        done
-    elif [ "$mode" = "strict" ]; then
-        kiq_log_err "Strict ownership check aborted: failed to list Docker volumes for cross-mode verification"
+    if ! all_vols="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume ls --format '{{.Name}}' 2>/dev/null)"; then
+        kiq_log_err "Ownership check aborted (fail-closed): failed to list Docker volumes for cross-mode verification"
         return 1
     fi
+    local fkey fvol
+    for fkey in ${KIQ_FOREIGN_VOLUME_KEYS:-}; do
+        fvol="${COMPOSE_PROJECT_NAME}_${fkey}"
+        if printf "%s\n" "$all_vols" | awk -v v="$fvol" '$0 == v {found=1; exit} END {exit found ? 0 : 1}'; then
+            kiq_log_err "Cross-mode volume collision: project '${COMPOSE_PROJECT_NAME}' has foreign-mode volume '${fvol}' incompatible with KAFKA_RUNTIME='${KAFKA_RUNTIME:-zookeeper}'"
+            return 1
+        fi
+    done
 
     # Cross-mode persistent KRaft identity record guard (reject legacy ZooKeeper targeting a KRaft project)
     if [ "${KAFKA_RUNTIME:-zookeeper}" = "zookeeper" ]; then
