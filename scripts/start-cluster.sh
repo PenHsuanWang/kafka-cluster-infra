@@ -26,6 +26,23 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/kraft-storage.sh
+. "${SCRIPT_DIR}/lib/kraft-storage.sh"
+
+_START_LOCK_RELEASED=false
+on_start_exit() {
+    local rc=$?
+    if [ "${_START_LOCK_RELEASED:-false}" = "true" ]; then
+        return 0
+    fi
+    _START_LOCK_RELEASED=true
+    if ! kiq_kraft_release_lifecycle_lock; then
+        if [ "$rc" -eq 0 ]; then
+            exit 1
+        fi
+    fi
+}
+trap 'on_start_exit' EXIT
 
 CORE_ONLY=false
 for arg in "$@"; do
@@ -155,6 +172,95 @@ wait_for_zookeeper_ensemble() {
     done
 }
 
+# Wait helper for KRaft 3-voter controller metadata quorum (IDs 101, 102, 103) (WP02.5)
+wait_for_kraft_quorum() {
+    local timeout_sec="$1"
+    local interval_sec="$2"
+    local expected_cid="$3"
+    local deadline=$(($(date +%s) + timeout_sec))
+
+    while true; do
+        local ctrl_ready=0
+        local ref_leader=""
+        local i svc status_out parsed_ok
+
+        for i in 1 2 3; do
+            svc="kafka-controller-${i}"
+            local rem=$((deadline - $(date +%s)))
+            if [ "$rem" -le 0 ]; then
+                return 124
+            fi
+            local cmd_t="$COMMAND_TIMEOUT_SECONDS"
+            if [ "$rem" -lt "$cmd_t" ]; then
+                cmd_t="$rem"
+            fi
+
+            if status_out="$(kiq_compose_timeout "$cmd_t" exec -T "$svc" \
+                kafka-metadata-quorum --bootstrap-controller "localhost:9093" describe --status 2>&1)"; then
+                if parsed_ok="$(python3 -c '
+import json, re, sys
+raw, exp_cid = sys.argv[1], sys.argv[2]
+if re.search(r"\b(ERROR|Exception|Timed out|Disconnect|Error while executing)\b", raw):
+    sys.exit(1)
+kv = {}
+for line in raw.splitlines():
+    if ":" in line:
+        k, v = line.split(":", 1)
+        kv[k.strip()] = v.strip()
+cid = kv.get("ClusterId", "")
+leader_s = kv.get("LeaderId", "")
+voters_s = kv.get("CurrentVoters", "")
+if not cid or (exp_cid and cid != exp_cid):
+    sys.exit(1)
+try:
+    leader = int(leader_s)
+except ValueError:
+    sys.exit(1)
+if leader not in (101, 102, 103):
+    sys.exit(1)
+voters = []
+try:
+    parsed_v = json.loads(voters_s)
+    for item in parsed_v:
+        if isinstance(item, int):
+            voters.append(item)
+        elif isinstance(item, dict) and "id" in item:
+            voters.append(int(item["id"]))
+except Exception:
+    voters = [int(x) for x in re.findall(r"\b([0-9]+)\b", voters_s)]
+if sorted(set(voters)) != [101, 102, 103]:
+    sys.exit(1)
+print(leader)
+' "$status_out" "$expected_cid" 2>/dev/null)"; then
+                    if [ -z "$ref_leader" ]; then
+                        ref_leader="$parsed_ok"
+                    fi
+                    if [ "$parsed_ok" = "$ref_leader" ]; then
+                        ctrl_ready=$((ctrl_ready + 1))
+                    fi
+                fi
+            fi
+        done
+
+        if [ "$ctrl_ready" -eq 3 ] && [ -n "$ref_leader" ]; then
+            return 0
+        fi
+
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            return 124
+        fi
+        local rem_sleep=$((deadline - $(date +%s)))
+        if [ "$rem_sleep" -le 0 ]; then
+            return 124
+        fi
+        local sleep_for="$interval_sec"
+        if [ "$rem_sleep" -lt "$sleep_for" ]; then
+            sleep_for="$rem_sleep"
+        fi
+        sleep "$sleep_for"
+    done
+}
+
 # Wait helper for Kafka broker registration (all 3 brokers reachable & IDs 1,2,3 registered)
 wait_for_kafka_brokers() {
     local timeout_sec="$1"
@@ -215,37 +321,172 @@ wait_for_kafka_brokers() {
     done
 }
 
-printf "%b=== KIQ-PR01 Hardened Kafka Cluster Startup ===%b\n\n" "$KIQ_BLUE" "$KIQ_NC"
+printf "%b=== KIQ Hardened Kafka Cluster Startup ===%b\n\n" "$KIQ_BLUE" "$KIQ_NC"
 
-# Stage 1: Resolve runtime configuration
+# Stage 1: Resolve runtime mode & configuration
 CURRENT_STAGE="1.config_resolution"
-kiq_log_info "[Stage 1/11] Resolving runtime configuration..."
+kiq_log_info "[Stage 1] Resolving runtime configuration..."
 kiq_load_runtime_config || fail_stage "$CURRENT_STAGE" "Failed to load runtime configuration"
 kiq_validate_config || fail_stage "$CURRENT_STAGE" "Runtime configuration failed contract validation"
-kiq_log_ok "Configuration resolved (project=${COMPOSE_PROJECT_NAME}, profile=${RESOURCE_PROFILE}, kafka=${KAFKA_VERSION})"
+kiq_log_ok "Configuration resolved (runtime=${KAFKA_RUNTIME}, project=${COMPOSE_PROJECT_NAME}, profile=${RESOURCE_PROFILE}, kafka=${KIQ_EFFECTIVE_KAFKA_VERSION})"
 
 # Stage 2: Verify Docker daemon and Compose availability
 CURRENT_STAGE="2.docker_and_compose"
-kiq_log_info "[Stage 2/11] Verifying Docker daemon and Compose CLI..."
+kiq_log_info "[Stage 2] Verifying Docker daemon and Compose CLI..."
 kiq_detect_compose_cmd || fail_stage "$CURRENT_STAGE" "Docker Compose v2+ is not available"
 kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" info >/dev/null 2>&1 || fail_stage "$CURRENT_STAGE" "Docker daemon is not reachable"
 kiq_log_ok "Docker daemon reachable; Compose CLI=${KIQ_COMPOSE_MODE} (${KIQ_COMPOSE_VERSION})"
 
-# Stage 3: Validate effective Compose configuration and project identity
-CURRENT_STAGE="3.compose_validation"
-kiq_log_info "[Stage 3/11] Validating effective Compose configuration and project identity..."
-kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --quiet || fail_stage "$CURRENT_STAGE" "Effective Compose configuration is invalid"
-kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project identity verification failed"
-kiq_log_ok "Compose configuration and project ownership verified"
+# Stage 3: Acquire shared daemon+project-scoped lifecycle lock BEFORE ownership checks
+# and runtime mutation so concurrent ZooKeeper and KRaft operations against the same
+# Compose project cannot race (R10, F01).
+CURRENT_STAGE="3.lifecycle_lock"
+kiq_log_info "[Stage 3] Acquiring project lifecycle lock and validating Compose & cross-mode ownership..."
+lifecycle_daemon_id=""
+lifecycle_daemon_id="$(kiq_get_docker_daemon_id)" || fail_stage "$CURRENT_STAGE" "Cannot acquire project lifecycle lock: Docker daemon identity unavailable"
+_KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT="true"
+kiq_kraft_acquire_lifecycle_lock "$lifecycle_daemon_id" "$COMPOSE_PROJECT_NAME" "start" || fail_stage "$CURRENT_STAGE" "Failed to acquire project lifecycle lock (concurrent operation or stale lock)"
 
-# Stage 4: Execute resource and storage preflight
+CURRENT_STAGE="3.compose_validation"
+kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --quiet || fail_stage "$CURRENT_STAGE" "Effective Compose configuration is invalid"
+kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project or cross-mode ownership verification failed"
+kiq_log_ok "Lifecycle lock acquired; Compose configuration and cross-mode project ownership verified"
+
+# Stage 4: Execute resource and storage preflight (propagate --core-only consistently, R05)
 CURRENT_STAGE="4.preflight"
-kiq_log_info "[Stage 4/11] Executing resource and storage preflight..."
-"${SCRIPT_DIR}/preflight.sh" || fail_stage "$CURRENT_STAGE" "Preflight checks reported FATAL condition(s)"
+kiq_log_info "[Stage 4] Executing resource and storage preflight..."
+if [ "$CORE_ONLY" = "true" ]; then
+    "${SCRIPT_DIR}/preflight.sh" --core-only || fail_stage "$CURRENT_STAGE" "Preflight checks (--core-only) reported FATAL/BLOCKED condition(s)"
+else
+    "${SCRIPT_DIR}/preflight.sh" || fail_stage "$CURRENT_STAGE" "Preflight checks reported FATAL/BLOCKED condition(s)"
+fi
 kiq_log_ok "Preflight checks passed"
 
-# Stage 5: Start required ZooKeeper services (idempotent & bounded; no forced pull or recreate)
+if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+    # --------------------------------------------------------------------------
+    # Modern Dedicated KRaft Startup Sequence (WP02.5 + R10/F01 shared lock)
+    # --------------------------------------------------------------------------
+    CURRENT_STAGE="5.kraft_identity_storage"
+    kiq_log_info "[Stage 5] Verifying/initializing persistent KRaft Cluster ID and storage under lifecycle lock..."
+    kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Cross-mode project ownership revalidation failed under lock"
+    kiq_kraft_prepare_identity_and_storage || fail_stage "$CURRENT_STAGE" "KRaft persistent identity or storage safety verification failed"
+    kiq_log_ok "KRaft Cluster ID verified (cluster_id=${KRAFT_CLUSTER_ID}, first_init=${KIQ_KRAFT_FIRST_INIT})"
+
+    CURRENT_STAGE="6.start_kraft_controllers"
+    kiq_log_info "[Stage 6] Starting dedicated KRaft controllers (kafka-controller-1..3, timeout=${COMPOSE_UP_TIMEOUT_SECONDS}s)..."
+    up_rc=0
+    kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d kafka-controller-1 kafka-controller-2 kafka-controller-3 || up_rc=$?
+    if [ "$up_rc" -eq 124 ]; then
+        fail_stage "$CURRENT_STAGE" "TIMEOUT: 'docker compose up -d kafka-controller-1..3' exceeded ${COMPOSE_UP_TIMEOUT_SECONDS}s" 124
+    elif [ "$up_rc" -ne 0 ]; then
+        fail_stage "$CURRENT_STAGE" "Failed to start KRaft controller services (exit=${up_rc})"
+    fi
+    kiq_log_ok "KRaft controller services started/reconciled"
+
+    CURRENT_STAGE="7.verify_kraft_quorum"
+    kiq_log_info "[Stage 7] Waiting for 3-voter KRaft metadata quorum (timeout=${KRAFT_CONTROLLER_STARTUP_TIMEOUT_SECONDS}s)..."
+    q_rc=0
+    wait_for_kraft_quorum "$KRAFT_CONTROLLER_STARTUP_TIMEOUT_SECONDS" "$READINESS_POLL_INTERVAL_SECONDS" "$KRAFT_CLUSTER_ID" || q_rc=$?
+    if [ "$q_rc" -ne 0 ]; then
+        fail_stage "$CURRENT_STAGE" "TIMEOUT: KRaft controller quorum (voters 101, 102, 103; cluster=${KRAFT_CLUSTER_ID}) did not reach 3/3 ready within ${KRAFT_CONTROLLER_STARTUP_TIMEOUT_SECONDS}s" "$q_rc"
+    fi
+    kiq_log_ok "KRaft metadata quorum ready (voters 101, 102, 103)"
+
+    CURRENT_STAGE="8.start_kafka_brokers"
+    kiq_log_info "[Stage 8] Starting dedicated Kafka brokers (kafka-1..3, timeout=${COMPOSE_UP_TIMEOUT_SECONDS}s)..."
+    up_rc=0
+    kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d kafka-1 kafka-2 kafka-3 || up_rc=$?
+    if [ "$up_rc" -eq 124 ]; then
+        fail_stage "$CURRENT_STAGE" "TIMEOUT: 'docker compose up -d kafka-1..3' exceeded ${COMPOSE_UP_TIMEOUT_SECONDS}s" 124
+    elif [ "$up_rc" -ne 0 ]; then
+        fail_stage "$CURRENT_STAGE" "Failed to start Kafka brokers (exit=${up_rc})"
+    fi
+    kiq_log_ok "Kafka broker services started/reconciled"
+
+    CURRENT_STAGE="9.verify_kafka_brokers"
+    kiq_log_info "[Stage 9] Waiting for all 3 Kafka brokers (IDs 1, 2, 3) to register (timeout=${KAFKA_STARTUP_TIMEOUT_SECONDS}s)..."
+    k_rc=0
+    wait_for_kafka_brokers "$KAFKA_STARTUP_TIMEOUT_SECONDS" "$READINESS_POLL_INTERVAL_SECONDS" || k_rc=$?
+    if [ "$k_rc" -ne 0 ]; then
+        fail_stage "$CURRENT_STAGE" "TIMEOUT: All 3 Kafka brokers (IDs 1, 2, 3) did not become ready within ${KAFKA_STARTUP_TIMEOUT_SECONDS}s" "$k_rc"
+    fi
+    kiq_log_ok "All 3 Kafka brokers registered and responding"
+
+    CURRENT_STAGE="10.confirm_kraft_storage"
+    kiq_log_info "[Stage 10] Confirming persistent KRaft node metadata across all 6 volumes..."
+    kiq_kraft_confirm_initialized || fail_stage "$CURRENT_STAGE" "Post-init verification of KRaft meta.properties failed"
+    kiq_log_ok "All 6 KRaft volumes verified with consistent cluster.id and node.id"
+
+    CURRENT_STAGE="11.strict_health"
+    kiq_log_info "[Stage 11] Running strict KRaft cluster health qualification..."
+    health_timeout=$((COMMAND_TIMEOUT_SECONDS * 6))
+    health_json=""
+    health_rc=0
+    health_json="$(kiq_run_with_timeout "$health_timeout" "${SCRIPT_DIR}/health-check.sh" --json)" || health_rc=$?
+    if [ "$health_rc" -eq 124 ]; then
+        fail_stage "$CURRENT_STAGE" "TIMEOUT: Strict cluster health qualification exceeded ${health_timeout}s" 124
+    elif [ "$health_rc" -ne 0 ]; then
+        fail_stage "$CURRENT_STAGE" "Strict cluster health qualification did not return HEALTHY (exit=${health_rc})"
+    fi
+    ESTABLISHED_CLUSTER_ID="$(python3 -c 'import json, sys; print((json.loads(sys.argv[1]).get("cluster_id") or "").strip())' "$health_json" 2>/dev/null || true)"
+    if [ -z "$ESTABLISHED_CLUSTER_ID" ] || [ "$ESTABLISHED_CLUSTER_ID" != "$KRAFT_CLUSTER_ID" ]; then
+        fail_stage "$CURRENT_STAGE" "Strict health Cluster ID ('${ESTABLISHED_CLUSTER_ID:-empty}') does not match expected KRaft Cluster ID '${KRAFT_CLUSTER_ID}'"
+    fi
+    kiq_log_ok "Strict KRaft cluster health qualification passed (HEALTHY, cluster_id=${ESTABLISHED_CLUSTER_ID})"
+
+    CURRENT_STAGE="12.readiness_probe"
+    kiq_log_info "[Stage 12] Executing bounded end-to-end readiness probe (timeout=${READINESS_PROBE_TIMEOUT_SECONDS}s)..."
+    probe_outer_timeout=$((READINESS_PROBE_TIMEOUT_SECONDS + COMMAND_TIMEOUT_SECONDS + 10))
+    probe_rc=0
+    kiq_run_with_timeout "$probe_outer_timeout" "${SCRIPT_DIR}/readiness-probe.sh" \
+        --mode internal \
+        --expected-cluster-id "$ESTABLISHED_CLUSTER_ID" || probe_rc=$?
+    if [ "$probe_rc" -eq 124 ]; then
+        fail_stage "$CURRENT_STAGE" "TIMEOUT: End-to-end readiness probe exceeded outer bound (${probe_outer_timeout}s)" 124
+    elif [ "$probe_rc" -ne 0 ]; then
+        fail_stage "$CURRENT_STAGE" "End-to-end readiness probe failed (exit=${probe_rc})"
+    fi
+    kiq_log_ok "End-to-end readiness probe passed"
+
+    CURRENT_STAGE="13.auxiliary_services"
+    if [ "$CORE_ONLY" = "false" ]; then
+        kiq_log_info "[Stage 13] Starting optional auxiliary services (kafka-ui, jmx-exporter)..."
+        aux_rc=0
+        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d kafka-ui jmx-exporter || aux_rc=$?
+        if [ "$aux_rc" -ne 0 ]; then
+            kiq_log_warn "Auxiliary services encountered a startup error (exit=${aux_rc}); core Kafka data-plane remains HEALTHY."
+        else
+            kiq_log_ok "Optional auxiliary services started/reconciled"
+        fi
+    fi
+
+    CURRENT_STAGE="14.report"
+    printf "\n%b=== KRaft Cluster Ready (Project: %s) ===%b\n\n" "$KIQ_GREEN" "$COMPOSE_PROJECT_NAME" "$KIQ_NC"
+    kiq_print_context_summary
+    printf "\nEffective Endpoints:\n"
+    printf "  Kafka External (PLAINTEXT): %s:%s, %s:%s, %s:%s (host bind: %s)\n" \
+        "$EXTERNAL_KAFKA_1_HOST" "$EXTERNAL_KAFKA_1_PORT" \
+        "$EXTERNAL_KAFKA_2_HOST" "$EXTERNAL_KAFKA_2_PORT" \
+        "$EXTERNAL_KAFKA_3_HOST" "$EXTERNAL_KAFKA_3_PORT" \
+        "$KAFKA_EXTERNAL_BIND_ADDRESS"
+    printf "  Kafka Internal (Docker):    kafka-1:19092, kafka-2:19093, kafka-3:19094\n"
+    printf "  KRaft Controllers (int):    101@kafka-controller-1:9093, 102@kafka-controller-2:9093, 103@kafka-controller-3:9093 (not published)\n"
+    printf "  Kafka UI (optional):        http://%s:%s\n" "$LOCAL_ADMIN_BIND_ADDRESS" "$KAFKA_UI_HOST_PORT"
+    printf "  JMX Exporter (optional):    http://%s:%s/metrics\n" "$LOCAL_ADMIN_BIND_ADDRESS" "$JMX_EXPORTER_HOST_PORT"
+    printf "\nNext commands:\n"
+    printf "  KAFKA_RUNTIME=kraft make health\n"
+    printf "  KAFKA_RUNTIME=kraft make quorum\n"
+    printf "  KAFKA_RUNTIME=kraft make readiness\n"
+    printf "  KAFKA_RUNTIME=kraft make topics\n"
+    exit 0
+fi
+
+# ------------------------------------------------------------------------------
+# Legacy ZooKeeper Startup Sequence (KIQ-PR01 preserved)
+# ------------------------------------------------------------------------------
+# Stage 5: Revalidate cross-mode ownership under lock & start required ZooKeeper services (idempotent & bounded; F01)
 CURRENT_STAGE="5.start_zookeeper"
+kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Cross-mode project ownership revalidation failed under lock"
 kiq_log_info "[Stage 5/11] Starting ZooKeeper ensemble (zookeeper-1..3, timeout=${COMPOSE_UP_TIMEOUT_SECONDS}s)..."
 up_rc=0
 kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d zookeeper-1 zookeeper-2 zookeeper-3 || up_rc=$?

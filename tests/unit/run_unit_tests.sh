@@ -61,9 +61,14 @@ fi
 # UT02: Successful readiness loop returns success
 # ------------------------------------------------------------------------------
 UT02_DIR="${TMP_BASE}/ut02"
+export KIQ_STATE_DIR="${TMP_BASE}/kiq_state"
 make_mock_bin "$UT02_DIR" "docker" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
-if [ "$1" = "info" ]; then echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu 22.04"; exit 0; fi
+if [ "$1" = "info" ]; then
+    [[ "$*" == *"{{.ID}}"* ]] && { echo "daemon-ut02"; exit 0; }
+    echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu 22.04"
+    exit 0
+fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "default"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 0; fi
@@ -145,7 +150,11 @@ fi
 UT03_DIR="${TMP_BASE}/ut03"
 make_mock_bin "$UT03_DIR" "docker" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
-if [ "$1" = "info" ]; then echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu 22.04"; exit 0; fi
+if [ "$1" = "info" ]; then
+    [[ "$*" == *"{{.ID}}"* ]] && { echo "daemon-ut03"; exit 0; }
+    echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu 22.04"
+    exit 0
+fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "default"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 0; fi
@@ -392,6 +401,7 @@ fi
 UT13_DIR="${TMP_BASE}/ut13"
 make_mock_bin "$UT13_DIR" "docker" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
+if [ "$1" = "info" ] && [[ "$*" == *"{{.ID}}"* ]]; then echo "daemon-ut13"; exit 0; fi
 if [ "$1" = "ps" ]; then echo "/some/other/unrelated/workspace"; exit 0; fi
 exit 0
 '
@@ -410,6 +420,7 @@ UT14_LOG="${UT14_DIR}/docker.log"
 make_mock_bin "$UT14_DIR" "docker" '
 printf "%s\n" "$*" >> "'"${UT14_LOG}"'"
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
+if [ "$1" = "info" ] && [[ "$*" == *"{{.ID}}"* ]]; then echo "daemon-ut14"; exit 0; fi
 if [ "$1" = "ps" ]; then
     for s in "$@"; do
         if [[ "$s" == *"working_dir"* ]]; then echo "'"${REPO_ROOT}"'"; exit 0; fi
@@ -455,6 +466,7 @@ UT16_LOG="${UT16_DIR}/docker.log"
 make_mock_bin "$UT16_DIR" "docker" '
 printf "%s\n" "$*" >> "'"${UT16_LOG}"'"
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
+if [ "$1" = "info" ] && [[ "$*" == *"{{.ID}}"* ]]; then echo "daemon-ut16"; exit 0; fi
 if [ "$1" = "ps" ]; then
     for s in "$@"; do
         if [[ "$s" == volume=* ]]; then exit 0; fi

@@ -27,22 +27,30 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/lib/runtime.sh"
 
 OUTPUT_JSON=false
+CORE_ONLY="${PREFLIGHT_CORE_ONLY:-false}"
 for arg in "$@"; do
     case "$arg" in
         --json) OUTPUT_JSON=true ;;
+        --core-only) CORE_ONLY=true ;;
         -h|--help)
             cat <<'EOF'
-Usage: scripts/preflight.sh [--json]
+Usage: scripts/preflight.sh [--json] [--core-only]
 
 Runs configuration, Docker daemon, Compose, topology, architecture, memory,
 authoritative Docker storage, image availability, host port ownership, and
 overlapping CIDR network subnet preflight checks.
 
+Options:
+  --json       Emit structured JSON output
+  --core-only  Require only core Kafka/control-plane images, ports, and memory
+               (optional kafka-ui and jmx-exporter reported as auxiliary warnings)
+
 Environment overrides:
+  KAFKA_RUNTIME=zookeeper|kraft
   PROFILE=local-dev|integration|performance|legacy-8g
   ENV_FILE=/path/to/env
   COMPOSE_PROJECT_NAME=<project>
-  PREFLIGHT_STRICT_STORAGE=true|false
+  PREFLIGHT_CORE_ONLY=true|false
   PREFLIGHT_REQUIRE_LOCAL_IMAGES=true|false
 EOF
             exit 0
@@ -110,7 +118,7 @@ emit_report_and_exit() {
     if [ "$OUTPUT_JSON" = "true" ]; then
         python3 -c '
 import json, sys
-verdict, p, w, u, mu, f, project, profile, version, topo, overrides_raw, raw = sys.argv[1:13]
+verdict, p, w, u, mu, f, rt_mode, core_only, project, profile, version, topo, overrides_raw, raw = sys.argv[1:15]
 checks = []
 for line in raw.splitlines():
     if not line.strip():
@@ -121,6 +129,8 @@ for line in raw.splitlines():
 
 print(json.dumps({
     "verdict": verdict,
+    "runtime_mode": rt_mode,
+    "core_only": core_only == "true",
     "project": project,
     "profile": profile,
     "kafka_version": version,
@@ -136,10 +146,10 @@ print(json.dumps({
     "checks": checks,
 }, indent=2))
 ' "$verdict" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$MANDATORY_UNKNOWN_COUNT" "$FATAL_COUNT" \
-  "${COMPOSE_PROJECT_NAME:-}" "${RESOURCE_PROFILE:-}" "${KAFKA_VERSION:-}" "$DAEMON_TOPOLOGY" "$ACTIVE_OVERRIDES" "$CHECKS_LOG"
+  "${KAFKA_RUNTIME:-zookeeper}" "$CORE_ONLY" "${COMPOSE_PROJECT_NAME:-}" "${RESOURCE_PROFILE:-}" "${KIQ_EFFECTIVE_KAFKA_VERSION:-${KAFKA_VERSION:-}}" "$DAEMON_TOPOLOGY" "$ACTIVE_OVERRIDES" "$CHECKS_LOG"
     else
-        printf "\nPreflight Summary: verdict=%s (topology=%s, pass=%d, warning=%d, unknown=%d, mandatory_unknown=%d, fatal=%d)\n" \
-            "$verdict" "$DAEMON_TOPOLOGY" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$MANDATORY_UNKNOWN_COUNT" "$FATAL_COUNT"
+        printf "\nPreflight Summary: verdict=%s (runtime=%s, core_only=%s, topology=%s, pass=%d, warning=%d, unknown=%d, mandatory_unknown=%d, fatal=%d)\n" \
+            "$verdict" "${KAFKA_RUNTIME:-zookeeper}" "$CORE_ONLY" "$DAEMON_TOPOLOGY" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$MANDATORY_UNKNOWN_COUNT" "$FATAL_COUNT"
         if [ -n "$ACTIVE_OVERRIDES" ]; then
             printf "Active overrides: %s\n" "$ACTIVE_OVERRIDES"
         fi
@@ -148,7 +158,7 @@ print(json.dumps({
 }
 
 if [ "$OUTPUT_JSON" = "false" ]; then
-    printf "%b=== KIQ-PR01 Preflight Check ===%b\n" "$KIQ_BLUE" "$KIQ_NC"
+    printf "%b=== KIQ Preflight Check ===%b\n" "$KIQ_BLUE" "$KIQ_NC"
 fi
 
 # 1. Load & validate configuration contract
@@ -162,7 +172,11 @@ if ! val_err="$(kiq_validate_config 2>&1)"; then
     record_check "config_contract" "FATAL" "Configuration validation failed: ${val_err}"
     emit_report_and_exit
 else
-    record_check "config_contract" "PASS" "Project=${COMPOSE_PROJECT_NAME}, Profile=${RESOURCE_PROFILE}, Kafka=${KAFKA_VERSION}, Heap=${KAFKA_HEAP_SIZE}, MemLimit=${KAFKA_MEMORY_LIMIT}"
+    if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+        record_check "config_contract" "PASS" "Runtime=kraft, Project=${COMPOSE_PROJECT_NAME}, Profile=${RESOURCE_PROFILE}, Kafka=${KIQ_EFFECTIVE_KAFKA_VERSION}, BrokerHeap/Mem=${KAFKA_HEAP_SIZE}/${KAFKA_MEMORY_LIMIT}, ControllerHeap/Mem=${KRAFT_CONTROLLER_HEAP_SIZE}/${KRAFT_CONTROLLER_MEMORY_LIMIT}"
+    else
+        record_check "config_contract" "PASS" "Runtime=zookeeper, Project=${COMPOSE_PROJECT_NAME}, Profile=${RESOURCE_PROFILE}, Kafka=${KIQ_EFFECTIVE_KAFKA_VERSION}, Heap=${KAFKA_HEAP_SIZE}, MemLimit=${KAFKA_MEMORY_LIMIT}"
+    fi
 fi
 
 # 2. Docker CLI & Daemon connectivity + daemon topology classification (R08)
@@ -293,32 +307,69 @@ case "$D_ARCH" in
         ;;
 esac
 
-# 7. Memory budget vs Docker daemon capacity
+# 7. Memory budget vs Docker daemon capacity (mode-aware & core-only aware, R05)
 kafka_heap_mib="$(kiq_size_to_mib "$KAFKA_HEAP_SIZE")"
 kafka_mem_mib="$(kiq_size_to_mib "$KAFKA_MEMORY_LIMIT")"
-zk_heap_mib="$(kiq_size_to_mib "$ZK_HEAP_SIZE")"
-zk_mem_mib="$(kiq_size_to_mib "$ZK_MEMORY_LIMIT")"
 ui_mem_mib="$(kiq_size_to_mib "$KAFKA_UI_MEMORY_LIMIT")"
 jmx_mem_mib="$(kiq_size_to_mib "$JMX_EXPORTER_MEMORY_LIMIT")"
+aux_mem_mib=$(( ui_mem_mib + jmx_mem_mib ))
+if [ "$CORE_ONLY" = "true" ]; then
+    aux_mem_mib=0
+fi
 
-total_heap_mib=$(( (kafka_heap_mib * 3) + (zk_heap_mib * 3) ))
-total_limits_mib=$(( (kafka_mem_mib * 3) + (zk_mem_mib * 3) + ui_mem_mib + jmx_mem_mib ))
+if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+    ctrl_heap_mib="$(kiq_size_to_mib "$KRAFT_CONTROLLER_HEAP_SIZE")"
+    ctrl_mem_mib="$(kiq_size_to_mib "$KRAFT_CONTROLLER_MEMORY_LIMIT")"
+    total_heap_mib=$(( (kafka_heap_mib * 3) + (ctrl_heap_mib * 3) ))
+    total_limits_mib=$(( (kafka_mem_mib * 3) + (ctrl_mem_mib * 3) + aux_mem_mib ))
+    if [ "$CORE_ONLY" = "true" ]; then
+        budget_label="3x brokers + 3x KRaft controllers (core-only)"
+    else
+        budget_label="3x brokers + 3x KRaft controllers + aux"
+    fi
+else
+    zk_heap_mib="$(kiq_size_to_mib "$ZK_HEAP_SIZE")"
+    zk_mem_mib="$(kiq_size_to_mib "$ZK_MEMORY_LIMIT")"
+    total_heap_mib=$(( (kafka_heap_mib * 3) + (zk_heap_mib * 3) ))
+    total_limits_mib=$(( (kafka_mem_mib * 3) + (zk_mem_mib * 3) + aux_mem_mib ))
+    if [ "$CORE_ONLY" = "true" ]; then
+        budget_label="3x brokers + 3x ZooKeeper (core-only)"
+    else
+        budget_label="3x brokers + 3x ZooKeeper + aux"
+    fi
+fi
 
 if [[ "${D_MEM_BYTES:-}" =~ ^[0-9]+$ ]] && [ "$D_MEM_BYTES" -gt 0 ]; then
     daemon_mem_mib=$(( D_MEM_BYTES / 1048576 ))
     if [ "$total_heap_mib" -ge "$daemon_mem_mib" ]; then
-        record_check "memory_budget" "FATAL" "Requested JVM heap (${total_heap_mib} MiB) meets/exceeds Docker daemon RAM (${daemon_mem_mib} MiB). Select a smaller profile (e.g. PROFILE=local-dev)."
+        record_check "memory_budget" "FATAL" "Requested JVM heap (${total_heap_mib} MiB; ${budget_label}) meets/exceeds Docker daemon RAM (${daemon_mem_mib} MiB). Select a smaller profile (e.g. PROFILE=local-dev)."
     elif [ "$total_limits_mib" -gt "$daemon_mem_mib" ]; then
-        record_check "memory_budget" "WARNING" "Sum of container limits (${total_limits_mib} MiB; JVM heap ${total_heap_mib} MiB) exceeds Docker daemon RAM (${daemon_mem_mib} MiB); page cache / OOM risk under load."
+        record_check "memory_budget" "WARNING" "Sum of container limits (${total_limits_mib} MiB; JVM heap ${total_heap_mib} MiB; ${budget_label}) exceeds Docker daemon RAM (${daemon_mem_mib} MiB); page cache / OOM risk under load."
     else
-        record_check "memory_budget" "PASS" "Docker daemon RAM=${daemon_mem_mib} MiB; total JVM heap=${total_heap_mib} MiB; total container limits=${total_limits_mib} MiB"
+        record_check "memory_budget" "PASS" "Docker daemon RAM=${daemon_mem_mib} MiB; total JVM heap=${total_heap_mib} MiB; total container limits=${total_limits_mib} MiB (${budget_label})"
     fi
 else
     record_check "memory_budget" "UNKNOWN" "Docker daemon memory capacity could not be determined from 'docker info'"
 fi
 
-# 8. Required image availability / pull capability
-REQUIRED_IMAGES="confluentinc/cp-zookeeper:${KAFKA_VERSION} confluentinc/cp-kafka:${KAFKA_VERSION} ${KAFKA_UI_IMAGE} ${JMX_EXPORTER_IMAGE}"
+# 8. Required core vs optional auxiliary image availability / pull capability (R05)
+if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+    CORE_IMAGES="confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}"
+    CORE_IMAGE_COUNT=1
+else
+    CORE_IMAGES="confluentinc/cp-zookeeper:${KIQ_EFFECTIVE_KAFKA_VERSION} confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}"
+    CORE_IMAGE_COUNT=2
+fi
+AUX_IMAGES="${KIQ_EFFECTIVE_UI_IMAGE} ${JMX_EXPORTER_IMAGE}"
+
+if [ "$CORE_ONLY" = "true" ]; then
+    REQUIRED_IMAGES="$CORE_IMAGES"
+    EXPECTED_IMAGE_COUNT="$CORE_IMAGE_COUNT"
+else
+    REQUIRED_IMAGES="${CORE_IMAGES} ${AUX_IMAGES}"
+    EXPECTED_IMAGE_COUNT=$((CORE_IMAGE_COUNT + 2))
+fi
+
 MISSING_LOCAL=""
 UNPULLABLE=""
 
@@ -340,7 +391,26 @@ if [ -n "$UNPULLABLE" ]; then
 elif [ -n "$MISSING_LOCAL" ]; then
     record_check "required_images" "WARNING" "Image(s) not cached locally (verified pullable):${MISSING_LOCAL}"
 else
-    record_check "required_images" "PASS" "All 4 pinned required images are cached locally"
+    if [ "$CORE_ONLY" = "true" ]; then
+        record_check "required_images" "PASS" "All ${EXPECTED_IMAGE_COUNT} pinned required core image(s) (${KAFKA_RUNTIME} core-only) are cached locally"
+    else
+        record_check "required_images" "PASS" "All ${EXPECTED_IMAGE_COUNT} pinned required images (${KAFKA_RUNTIME} mode) are cached locally"
+    fi
+fi
+
+# In core-only mode, report optional auxiliary image availability separately (never blocks core startup)
+if [ "$CORE_ONLY" = "true" ]; then
+    AUX_UNAVAIL=""
+    for aux_img in $AUX_IMAGES; do
+        if ! kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" image inspect "$aux_img" >/dev/null 2>&1; then
+            AUX_UNAVAIL="${AUX_UNAVAIL} ${aux_img}"
+        fi
+    done
+    if [ -n "$AUX_UNAVAIL" ]; then
+        record_check "auxiliary_images" "WARNING" "Optional auxiliary image(s) not cached locally (skipped in --core-only mode):${AUX_UNAVAIL}"
+    else
+        record_check "auxiliary_images" "PASS" "Optional auxiliary images cached locally (not required in --core-only mode)"
+    fi
 fi
 
 # 9. Authoritative Docker storage check (R08 — never substitute client df for remote/VM daemons)
@@ -366,9 +436,9 @@ fi
 
 # Case B: docker_desktop / wsl2 / remote_daemon (or unreadable local RootDir) — daemon-side probe via cached Kafka image
 if [ "$STORAGE_MEASURED" = "false" ] && [ "${PREFLIGHT_DISABLE_STORAGE_PROBE:-false}" != "true" ]; then
-    if kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" image inspect "confluentinc/cp-kafka:${KAFKA_VERSION}" >/dev/null 2>&1; then
+    if kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" image inspect "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" >/dev/null 2>&1; then
         if df_line="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
-            run --rm --entrypoint df "confluentinc/cp-kafka:${KAFKA_VERSION}" -Pk /var/lib/kafka/data 2>/dev/null | awk 'NR==2 {print $4}')"; then
+            run --rm --entrypoint df "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" -Pk /var/lib/kafka/data 2>/dev/null | awk 'NR==2 {print $4}')"; then
             if [[ "$df_line" =~ ^[0-9]+$ ]]; then
                 STORAGE_AVAIL_KB="$df_line"
                 STORAGE_MEASURED=true
@@ -395,11 +465,11 @@ else
         ACTIVE_OVERRIDES="${ACTIVE_OVERRIDES} PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true"
         record_check "docker_storage" "UNKNOWN" "Authoritative Docker daemon storage unverified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}); continuing ONLY due to explicit override PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true" "false"
     else
-        record_check "docker_storage" "UNKNOWN" "Mandatory precondition blocked: authoritative Docker daemon volume storage could not be verified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, RootDir=${D_ROOT_DIR}); pull 'confluentinc/cp-kafka:${KAFKA_VERSION}' first ('make pull') or opt in explicitly with PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true" "true"
+        record_check "docker_storage" "UNKNOWN" "Mandatory precondition blocked: authoritative Docker daemon volume storage could not be verified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, RootDir=${D_ROOT_DIR}); pull 'confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}' first ('KAFKA_RUNTIME=${KAFKA_RUNTIME} make pull') or opt in explicitly with PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true" "true"
     fi
 fi
 
-# 10. Host port availability & project ownership check (fail-closed on docker ps failure; no client socket bind for remote daemons) (R08)
+# 10. Host port availability & project ownership check (fail-closed on docker ps failure; no client socket bind for remote daemons) (R08, WP02.8)
 PROJECT_PORTS=""
 ALL_DOCKER_PORTS=""
 PORT_QUERY_FAILED=false
@@ -418,7 +488,26 @@ if [ "$PORT_QUERY_FAILED" = "true" ]; then
 else
     PORT_CONFLICTS=""
     REMOTE_HOST_PORT_UNVERIFIED=false
-    CHECK_PORT_SPECS="
+    if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+        # KRaft publishes only external broker + loopback JMX (+ UI/JMX Exporter when not --core-only)
+        CHECK_PORT_SPECS="
+EXTERNAL_KAFKA_1_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_1_PORT}
+EXTERNAL_KAFKA_2_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_2_PORT}
+EXTERNAL_KAFKA_3_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_3_PORT}
+KAFKA_1_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_1_JMX_HOST_PORT}
+KAFKA_2_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_2_JMX_HOST_PORT}
+KAFKA_3_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_3_JMX_HOST_PORT}
+"
+        EXPECTED_PORT_COUNT=6
+        if [ "$CORE_ONLY" != "true" ]; then
+            CHECK_PORT_SPECS="${CHECK_PORT_SPECS}
+KAFKA_UI_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_UI_HOST_PORT}
+JMX_EXPORTER_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${JMX_EXPORTER_HOST_PORT}
+"
+            EXPECTED_PORT_COUNT=8
+        fi
+    else
+        CHECK_PORT_SPECS="
 EXTERNAL_KAFKA_1_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_1_PORT}
 EXTERNAL_KAFKA_2_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_2_PORT}
 EXTERNAL_KAFKA_3_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_3_PORT}
@@ -428,9 +517,16 @@ ZK_3_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${ZK_3_HOST_PORT}
 KAFKA_1_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_1_JMX_HOST_PORT}
 KAFKA_2_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_2_JMX_HOST_PORT}
 KAFKA_3_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_3_JMX_HOST_PORT}
+"
+        EXPECTED_PORT_COUNT=9
+        if [ "$CORE_ONLY" != "true" ]; then
+            CHECK_PORT_SPECS="${CHECK_PORT_SPECS}
 KAFKA_UI_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_UI_HOST_PORT}
 JMX_EXPORTER_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${JMX_EXPORTER_HOST_PORT}
 "
+            EXPECTED_PORT_COUNT=11
+        fi
+    fi
 
     for spec in $CHECK_PORT_SPECS; do
         IFS=':' read -r p_name p_bind p_port <<< "$spec"
@@ -476,7 +572,7 @@ finally:
     elif [ "$REMOTE_HOST_PORT_UNVERIFIED" = "true" ]; then
         record_check "host_ports" "UNKNOWN" "No Docker container port conflicts on remote daemon; non-Docker processes on remote host cannot be verified via client-side socket bind"
     else
-        record_check "host_ports" "PASS" "All 11 configured host ports are available or owned by project '${COMPOSE_PROJECT_NAME}'"
+        record_check "host_ports" "PASS" "All ${EXPECTED_PORT_COUNT} configured host ports (${KAFKA_RUNTIME} mode) are available or owned by project '${COMPOSE_PROJECT_NAME}'"
     fi
 fi
 

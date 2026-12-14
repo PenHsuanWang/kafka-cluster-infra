@@ -34,20 +34,27 @@ else
     KIQ_NC=''
 fi
 
-# Known service and persistent volume identifiers for KIQ-PR01
+# Known service and persistent volume identifiers (mode-aware; default legacy PR01 ZooKeeper)
 KIQ_ZK_SERVICES="zookeeper-1 zookeeper-2 zookeeper-3"
+KIQ_KRAFT_CONTROLLER_SERVICES=""
+KIQ_CONTROL_PLANE_SERVICES="zookeeper-1 zookeeper-2 zookeeper-3"
 KIQ_KAFKA_SERVICES="kafka-1 kafka-2 kafka-3"
 KIQ_REQUIRED_SERVICES="zookeeper-1 zookeeper-2 zookeeper-3 kafka-1 kafka-2 kafka-3"
 KIQ_AUX_SERVICES="kafka-ui jmx-exporter"
 KIQ_EXPECTED_VOLUME_KEYS="zookeeper-1-data zookeeper-1-logs zookeeper-2-data zookeeper-2-logs zookeeper-3-data zookeeper-3-logs kafka-1-data kafka-2-data kafka-3-data"
+KIQ_FOREIGN_VOLUME_KEYS="kraft-controller-1-metadata kraft-controller-2-metadata kraft-controller-3-metadata kraft-broker-1-data kraft-broker-2-data kraft-broker-3-data"
 
-# Explicit allowlist of supported configuration keys permitted in env files (R02).
+# Explicit allowlist of supported configuration keys permitted in env files (R02, WP02.3).
 # Runtime-control variables (PATH, DOCKER_HOST, DOCKER_CONTEXT, KIQ_*, ALLOW_*,
 # CONFIRM_PROJECT, etc.) are intentionally excluded and rejected in env files.
 KIQ_SUPPORTED_CONFIG_KEYS="
+KAFKA_RUNTIME
 COMPOSE_PROJECT_NAME
+KRAFT_COMPOSE_PROJECT_NAME
 KAFKA_VERSION
+KRAFT_KAFKA_VERSION
 KAFKA_UI_IMAGE
+KRAFT_KAFKA_UI_IMAGE
 JMX_EXPORTER_IMAGE
 EXTERNAL_KAFKA_1_HOST
 EXTERNAL_KAFKA_2_HOST
@@ -72,18 +79,25 @@ KAFKA_CPU_LIMIT
 ZK_HEAP_SIZE
 ZK_MEMORY_LIMIT
 ZK_CPU_LIMIT
+KRAFT_CONTROLLER_HEAP_SIZE
+KRAFT_CONTROLLER_MEMORY_LIMIT
+KRAFT_CONTROLLER_CPU_LIMIT
 KAFKA_UI_MEMORY_LIMIT
 KAFKA_UI_CPU_LIMIT
 JMX_EXPORTER_MEMORY_LIMIT
 JMX_EXPORTER_CPU_LIMIT
 LOG_RETENTION_HOURS
 SUBNET
+KRAFT_SUBNET
 COMPOSE_UP_TIMEOUT_SECONDS
 ZK_STARTUP_TIMEOUT_SECONDS
+KRAFT_CONTROLLER_STARTUP_TIMEOUT_SECONDS
 KAFKA_STARTUP_TIMEOUT_SECONDS
 READINESS_PROBE_TIMEOUT_SECONDS
 READINESS_POLL_INTERVAL_SECONDS
 COMMAND_TIMEOUT_SECONDS
+KRAFT_QUORUM_MAX_LAG
+KRAFT_QUORUM_MAX_LAG_TIME_MS
 PREFLIGHT_WARN_DISK_GB
 PREFLIGHT_MIN_DISK_GB
 "
@@ -332,10 +346,12 @@ kiq_parse_env_file() {
 
     # Commit validated assignments (respecting caller shell overrides)
     local entry
+    _KIQ_LAST_PARSED_KEYS=" "
     while IFS= read -r entry; do
         [ -z "$entry" ] && continue
         key="${entry%%=*}"
         val="${entry#*=}"
+        _KIQ_LAST_PARSED_KEYS="${_KIQ_LAST_PARSED_KEYS}${key} "
         if _kiq_is_shell_overridden "$key"; then
             continue
         fi
@@ -365,12 +381,17 @@ kiq_validate_profile_name() {
 #   3. Explicit PROFILE (config/profiles/<PROFILE>.env, if set)
 #   4. Repository root .env (if present)
 #   5. Built-in safe defaults matching .env.example (lowest)
+#
+# Mode-aware selection (WP02.3):
+#   - KAFKA_RUNTIME defaults to 'zookeeper' (preserves PR01 legacy compatibility)
+#   - KAFKA_RUNTIME=kraft selects docker-compose.kraft.yml, KRAFT_KAFKA_VERSION (8.2.5),
+#     and distinct default project/subnet unless COMPOSE_PROJECT_NAME/SUBNET was
+#     explicitly overridden in shell or ENV_FILE.
 kiq_load_runtime_config() {
     KIQ_REPO_ROOT="$(kiq_resolve_repo_root)"
     export KIQ_REPO_ROOT
 
-    KIQ_COMPOSE_FILE="${KIQ_COMPOSE_FILE:-${KIQ_REPO_ROOT}/docker-compose.yml}"
-    export KIQ_COMPOSE_FILE
+    local caller_compose_file="${KIQ_COMPOSE_FILE:-}"
 
     KIQ_DOCKER_BIN="${KIQ_DOCKER_BIN:-docker}"
     KIQ_LEGACY_COMPOSE_BIN="${KIQ_LEGACY_COMPOSE_BIN:-docker-compose}"
@@ -384,6 +405,16 @@ kiq_load_runtime_config() {
             _KIQ_SHELL_OVERRIDES="${_KIQ_SHELL_OVERRIDES} ${k}"
         fi
     done
+
+    # Track keys explicitly provided by caller shell or explicit ENV_FILE (not root .env)
+    local explicit_project_override=false
+    local explicit_subnet_override=false
+    if _kiq_is_shell_overridden "COMPOSE_PROJECT_NAME"; then
+        explicit_project_override=true
+    fi
+    if _kiq_is_shell_overridden "SUBNET"; then
+        explicit_subnet_override=true
+    fi
 
     # Track loaded config sources for observability/debugging
     KIQ_CONFIG_SOURCES=""
@@ -428,6 +459,12 @@ kiq_load_runtime_config() {
         fi
         kiq_parse_env_file "$resolved_env_file" || return 1
         KIQ_CONFIG_SOURCES="${KIQ_CONFIG_SOURCES} ${resolved_env_file}"
+        case "${_KIQ_LAST_PARSED_KEYS:-}" in
+            *" COMPOSE_PROJECT_NAME "*) explicit_project_override=true ;;
+        esac
+        case "${_KIQ_LAST_PARSED_KEYS:-}" in
+            *" SUBNET "*) explicit_subnet_override=true ;;
+        esac
     fi
 
     # Layer 5: Built-in safe defaults for anything still unset (never overwrite explicit empty shell values!)
@@ -439,9 +476,13 @@ kiq_load_runtime_config() {
         fi
     }
 
+    _kiq_default_if_unset KAFKA_RUNTIME "zookeeper"
     _kiq_default_if_unset COMPOSE_PROJECT_NAME "kafka-prod-cluster"
+    _kiq_default_if_unset KRAFT_COMPOSE_PROJECT_NAME "kafka-kraft-cluster"
     _kiq_default_if_unset KAFKA_VERSION "7.5.0"
+    _kiq_default_if_unset KRAFT_KAFKA_VERSION "8.2.5"
     _kiq_default_if_unset KAFKA_UI_IMAGE "provectuslabs/kafka-ui:v0.7.2"
+    _kiq_default_if_unset KRAFT_KAFKA_UI_IMAGE "kafbat/kafka-ui:v1.5.1"
     _kiq_default_if_unset JMX_EXPORTER_IMAGE "bitnamilegacy/jmx-exporter:1.4.0"
 
     _kiq_default_if_unset EXTERNAL_KAFKA_1_HOST "localhost"
@@ -469,6 +510,9 @@ kiq_load_runtime_config() {
     _kiq_default_if_unset ZK_HEAP_SIZE "256M"
     _kiq_default_if_unset ZK_MEMORY_LIMIT "512M"
     _kiq_default_if_unset ZK_CPU_LIMIT "0.5"
+    _kiq_default_if_unset KRAFT_CONTROLLER_HEAP_SIZE "512M"
+    _kiq_default_if_unset KRAFT_CONTROLLER_MEMORY_LIMIT "1G"
+    _kiq_default_if_unset KRAFT_CONTROLLER_CPU_LIMIT "1.0"
     _kiq_default_if_unset KAFKA_UI_MEMORY_LIMIT "512M"
     _kiq_default_if_unset KAFKA_UI_CPU_LIMIT "0.5"
     _kiq_default_if_unset JMX_EXPORTER_MEMORY_LIMIT "256M"
@@ -476,15 +520,82 @@ kiq_load_runtime_config() {
 
     _kiq_default_if_unset LOG_RETENTION_HOURS "168"
     _kiq_default_if_unset SUBNET "172.25.0.0/16"
+    _kiq_default_if_unset KRAFT_SUBNET "172.26.0.0/16"
 
     _kiq_default_if_unset COMPOSE_UP_TIMEOUT_SECONDS "180"
     _kiq_default_if_unset ZK_STARTUP_TIMEOUT_SECONDS "120"
+    _kiq_default_if_unset KRAFT_CONTROLLER_STARTUP_TIMEOUT_SECONDS "120"
     _kiq_default_if_unset KAFKA_STARTUP_TIMEOUT_SECONDS "240"
     _kiq_default_if_unset READINESS_PROBE_TIMEOUT_SECONDS "90"
     _kiq_default_if_unset READINESS_POLL_INTERVAL_SECONDS "2"
     _kiq_default_if_unset COMMAND_TIMEOUT_SECONDS "15"
+    _kiq_default_if_unset KRAFT_QUORUM_MAX_LAG "100"
+    _kiq_default_if_unset KRAFT_QUORUM_MAX_LAG_TIME_MS "10000"
     _kiq_default_if_unset PREFLIGHT_WARN_DISK_GB "10"
     _kiq_default_if_unset PREFLIGHT_MIN_DISK_GB "2"
+
+    # Validate KAFKA_RUNTIME strictly before resolving Compose file and inventories
+    case "${KAFKA_RUNTIME:-}" in
+        zookeeper)
+            local expected_compose="${KIQ_REPO_ROOT}/docker-compose.yml"
+            KIQ_EFFECTIVE_KAFKA_VERSION="$KAFKA_VERSION"
+            KIQ_EFFECTIVE_UI_IMAGE="$KAFKA_UI_IMAGE"
+            KIQ_ZK_SERVICES="zookeeper-1 zookeeper-2 zookeeper-3"
+            KIQ_KRAFT_CONTROLLER_SERVICES=""
+            KIQ_CONTROL_PLANE_SERVICES="zookeeper-1 zookeeper-2 zookeeper-3"
+            KIQ_KAFKA_SERVICES="kafka-1 kafka-2 kafka-3"
+            KIQ_REQUIRED_SERVICES="zookeeper-1 zookeeper-2 zookeeper-3 kafka-1 kafka-2 kafka-3"
+            KIQ_AUX_SERVICES="kafka-ui jmx-exporter"
+            KIQ_EXPECTED_VOLUME_KEYS="zookeeper-1-data zookeeper-1-logs zookeeper-2-data zookeeper-2-logs zookeeper-3-data zookeeper-3-logs kafka-1-data kafka-2-data kafka-3-data"
+            KIQ_FOREIGN_VOLUME_KEYS="kraft-controller-1-metadata kraft-controller-2-metadata kraft-controller-3-metadata kraft-broker-1-data kraft-broker-2-data kraft-broker-3-data"
+            ;;
+        kraft)
+            local expected_compose="${KIQ_REPO_ROOT}/docker-compose.kraft.yml"
+            # Distinct default project identity & subnet for KRaft unless explicitly overridden
+            if [ "$explicit_project_override" = "false" ]; then
+                COMPOSE_PROJECT_NAME="$KRAFT_COMPOSE_PROJECT_NAME"
+            fi
+            if [ "$explicit_subnet_override" = "false" ]; then
+                SUBNET="$KRAFT_SUBNET"
+            fi
+            KIQ_EFFECTIVE_KAFKA_VERSION="$KRAFT_KAFKA_VERSION"
+            KIQ_EFFECTIVE_UI_IMAGE="$KRAFT_KAFKA_UI_IMAGE"
+            KIQ_ZK_SERVICES=""
+            KIQ_KRAFT_CONTROLLER_SERVICES="kafka-controller-1 kafka-controller-2 kafka-controller-3"
+            KIQ_CONTROL_PLANE_SERVICES="kafka-controller-1 kafka-controller-2 kafka-controller-3"
+            KIQ_KAFKA_SERVICES="kafka-1 kafka-2 kafka-3"
+            KIQ_REQUIRED_SERVICES="kafka-controller-1 kafka-controller-2 kafka-controller-3 kafka-1 kafka-2 kafka-3"
+            KIQ_AUX_SERVICES="kafka-ui jmx-exporter"
+            KIQ_EXPECTED_VOLUME_KEYS="kraft-controller-1-metadata kraft-controller-2-metadata kraft-controller-3-metadata kraft-broker-1-data kraft-broker-2-data kraft-broker-3-data"
+            KIQ_FOREIGN_VOLUME_KEYS="zookeeper-1-data zookeeper-1-logs zookeeper-2-data zookeeper-2-logs zookeeper-3-data zookeeper-3-logs kafka-1-data kafka-2-data kafka-3-data"
+            ;;
+        *)
+            kiq_log_err "Invalid KAFKA_RUNTIME='${KAFKA_RUNTIME:-}' (supported values: zookeeper, kraft)"
+            return 1
+            ;;
+    esac
+
+    # Detect conflicting or unsupported explicit KIQ_COMPOSE_FILE overrides (WP02.3 / KU04)
+    if [ -n "$caller_compose_file" ]; then
+        local resolved_caller_cf="$caller_compose_file"
+        if [ -f "$caller_compose_file" ]; then
+            resolved_caller_cf="$(cd "$(dirname "$caller_compose_file")" && pwd -P)/$(basename "$caller_compose_file")"
+        elif [ -f "${KIQ_REPO_ROOT}/${caller_compose_file}" ]; then
+            resolved_caller_cf="$(cd "$(dirname "${KIQ_REPO_ROOT}/${caller_compose_file}")" && pwd -P)/$(basename "$caller_compose_file")"
+        fi
+        local resolved_expected_cf
+        resolved_expected_cf="$(cd "$(dirname "$expected_compose")" && pwd -P)/$(basename "$expected_compose")"
+        if [ "$resolved_caller_cf" != "$resolved_expected_cf" ]; then
+            kiq_log_err "Conflicting or unsupported KIQ_COMPOSE_FILE='${caller_compose_file}' for KAFKA_RUNTIME='${KAFKA_RUNTIME}' (expected '${expected_compose}'). Select runtime mode via KAFKA_RUNTIME=zookeeper|kraft."
+            return 1
+        fi
+    fi
+
+    KIQ_COMPOSE_FILE="$expected_compose"
+    export KIQ_COMPOSE_FILE KIQ_EFFECTIVE_KAFKA_VERSION KIQ_EFFECTIVE_UI_IMAGE
+    export KIQ_ZK_SERVICES KIQ_KRAFT_CONTROLLER_SERVICES KIQ_CONTROL_PLANE_SERVICES
+    export KIQ_KAFKA_SERVICES KIQ_REQUIRED_SERVICES KIQ_AUX_SERVICES
+    export KIQ_EXPECTED_VOLUME_KEYS KIQ_FOREIGN_VOLUME_KEYS
 
     # Export all resolved config keys so child docker compose processes see exact values
     for k in $KIQ_SUPPORTED_CONFIG_KEYS; do
@@ -564,9 +675,17 @@ kiq_is_positive_decimal() {
     awk -v v="$val" 'BEGIN { exit (v > 0) ? 0 : 1 }'
 }
 
-# Validate configuration contract and cross-parameter relationships
+# Validate configuration contract and cross-parameter relationships (mode-aware)
 kiq_validate_config() {
     local errors=0
+
+    case "${KAFKA_RUNTIME:-}" in
+        zookeeper|kraft) ;;
+        *)
+            kiq_log_err "Invalid KAFKA_RUNTIME='${KAFKA_RUNTIME:-}' (supported: zookeeper, kraft)"
+            errors=$((errors + 1))
+            ;;
+    esac
 
     if [ ! -f "$KIQ_COMPOSE_FILE" ]; then
         kiq_log_err "Compose file not found: ${KIQ_COMPOSE_FILE}"
@@ -582,21 +701,50 @@ kiq_validate_config() {
         errors=$((errors + 1))
     fi
 
-    # Qualified Kafka/ZooKeeper baseline version check
-    if [ -z "${KAFKA_VERSION:-}" ]; then
-        kiq_log_err "KAFKA_VERSION must not be empty"
-        errors=$((errors + 1))
-    elif [ "$KAFKA_VERSION" = "latest" ]; then
-        kiq_log_err "KAFKA_VERSION must not be 'latest'"
-        errors=$((errors + 1))
-    elif [ "$KAFKA_VERSION" != "7.5.0" ] && [ "${ALLOW_UNQUALIFIED_KAFKA_VERSION:-false}" != "true" ]; then
-        kiq_log_err "KAFKA_VERSION='${KAFKA_VERSION}' is not the KIQ-PR01 qualified baseline (7.5.0). Set ALLOW_UNQUALIFIED_KAFKA_VERSION=true only for explicit experimentation."
-        errors=$((errors + 1))
+    # Mode-specific qualified Kafka baseline version check (WP02.1, WP02.3, KU05)
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "zookeeper" ]; then
+        if [ -z "${KAFKA_VERSION:-}" ]; then
+            kiq_log_err "KAFKA_VERSION must not be empty"
+            errors=$((errors + 1))
+        elif [ "$KAFKA_VERSION" = "latest" ]; then
+            kiq_log_err "KAFKA_VERSION must not be 'latest'"
+            errors=$((errors + 1))
+        elif [ "$KAFKA_VERSION" != "7.5.0" ] && [ "${ALLOW_UNQUALIFIED_KAFKA_VERSION:-false}" != "true" ]; then
+            kiq_log_err "KAFKA_VERSION='${KAFKA_VERSION}' is not the KIQ-PR01 qualified ZooKeeper baseline (7.5.0). Set ALLOW_UNQUALIFIED_KAFKA_VERSION=true only for explicit experimentation."
+            errors=$((errors + 1))
+        fi
+    else
+        if [ -z "${KRAFT_KAFKA_VERSION:-}" ]; then
+            kiq_log_err "KRAFT_KAFKA_VERSION must not be empty"
+            errors=$((errors + 1))
+        elif [ "$KRAFT_KAFKA_VERSION" = "latest" ]; then
+            kiq_log_err "KRAFT_KAFKA_VERSION must not be 'latest'"
+            errors=$((errors + 1))
+        elif [ "$KRAFT_KAFKA_VERSION" = "7.5.0" ]; then
+            kiq_log_err "KRAFT_KAFKA_VERSION='7.5.0' is disallowed in KRaft mode (legacy PR01 image; qualified KRaft baseline is 8.2.5)"
+            errors=$((errors + 1))
+        elif [ "$KRAFT_KAFKA_VERSION" != "8.2.5" ] && [ "${ALLOW_UNQUALIFIED_KAFKA_VERSION:-false}" != "true" ]; then
+            kiq_log_err "KRAFT_KAFKA_VERSION='${KRAFT_KAFKA_VERSION}' is not the KIQ-PR02 qualified KRaft baseline (8.2.5). Set ALLOW_UNQUALIFIED_KAFKA_VERSION=true only for explicit experimentation."
+            errors=$((errors + 1))
+        fi
+        # Reject hard-coded example Cluster ID or malformed explicit KRAFT_CLUSTER_ID if provided
+        if [ -n "${KRAFT_CLUSTER_ID:-}" ]; then
+            if [ "$KRAFT_CLUSTER_ID" = "MkU3OEVBNTcwNTJENDM2Qk" ]; then
+                kiq_log_err "KRAFT_CLUSTER_ID uses the banned hard-coded example Cluster ID; remove it to allow safe persistent identity initialization"
+                errors=$((errors + 1))
+            elif ! [[ "$KRAFT_CLUSTER_ID" =~ ^[A-Za-z0-9_-]{22}$ ]]; then
+                kiq_log_err "KRAFT_CLUSTER_ID='${KRAFT_CLUSTER_ID}' is invalid (expected 22-character base64url Kafka UUID)"
+                errors=$((errors + 1))
+            fi
+        fi
     fi
 
     # Auxiliary images must be pinned (not floating :latest)
-    local img_var img_val
-    for img_var in KAFKA_UI_IMAGE JMX_EXPORTER_IMAGE; do
+    local img_var img_val aux_img_vars="KAFKA_UI_IMAGE JMX_EXPORTER_IMAGE"
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ]; then
+        aux_img_vars="KRAFT_KAFKA_UI_IMAGE JMX_EXPORTER_IMAGE"
+    fi
+    for img_var in $aux_img_vars; do
         img_val="${!img_var:-}"
         if [ -z "$img_val" ]; then
             kiq_log_err "${img_var} must not be empty"
@@ -642,13 +790,14 @@ kiq_validate_config() {
         fi
     done
 
-    # Port validations & duplicate host port detection
-    local p_var p_val seen_ports=" "
-    for p_var in \
-        EXTERNAL_KAFKA_1_PORT EXTERNAL_KAFKA_2_PORT EXTERNAL_KAFKA_3_PORT \
-        ZK_1_HOST_PORT ZK_2_HOST_PORT ZK_3_HOST_PORT \
-        KAFKA_1_JMX_HOST_PORT KAFKA_2_JMX_HOST_PORT KAFKA_3_JMX_HOST_PORT \
-        KAFKA_UI_HOST_PORT JMX_EXPORTER_HOST_PORT; do
+    # Port validations & duplicate host port detection (mode-specific published ports)
+    local p_var p_val seen_ports=" " port_vars
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ]; then
+        port_vars="EXTERNAL_KAFKA_1_PORT EXTERNAL_KAFKA_2_PORT EXTERNAL_KAFKA_3_PORT KAFKA_1_JMX_HOST_PORT KAFKA_2_JMX_HOST_PORT KAFKA_3_JMX_HOST_PORT KAFKA_UI_HOST_PORT JMX_EXPORTER_HOST_PORT"
+    else
+        port_vars="EXTERNAL_KAFKA_1_PORT EXTERNAL_KAFKA_2_PORT EXTERNAL_KAFKA_3_PORT ZK_1_HOST_PORT ZK_2_HOST_PORT ZK_3_HOST_PORT KAFKA_1_JMX_HOST_PORT KAFKA_2_JMX_HOST_PORT KAFKA_3_JMX_HOST_PORT KAFKA_UI_HOST_PORT JMX_EXPORTER_HOST_PORT"
+    fi
+    for p_var in $port_vars; do
         p_val="${!p_var:-}"
         if ! kiq_is_valid_port "$p_val"; then
             kiq_log_err "${p_var}='${p_val}' must be a valid TCP port (1-65535)"
@@ -679,7 +828,7 @@ kiq_validate_config() {
     fi
 
     # Memory sizes and heap vs container memory limit relationships
-    local kafka_heap_mib="" kafka_mem_mib="" zk_heap_mib="" zk_mem_mib="" ui_mem_mib="" jmx_mem_mib=""
+    local kafka_heap_mib="" kafka_mem_mib="" zk_heap_mib="" zk_mem_mib="" ctrl_heap_mib="" ctrl_mem_mib="" ui_mem_mib="" jmx_mem_mib=""
     if ! kafka_heap_mib="$(kiq_size_to_mib "${KAFKA_HEAP_SIZE:-}")" || [ "$kafka_heap_mib" -lt 256 ]; then
         kiq_log_err "KAFKA_HEAP_SIZE='${KAFKA_HEAP_SIZE:-}' must be a valid size >= 256M (e.g. 512M, 1G, 2G)"
         errors=$((errors + 1))
@@ -696,19 +845,37 @@ kiq_validate_config() {
         fi
     fi
 
-    if ! zk_heap_mib="$(kiq_size_to_mib "${ZK_HEAP_SIZE:-}")" || [ "$zk_heap_mib" -lt 128 ]; then
-        kiq_log_err "ZK_HEAP_SIZE='${ZK_HEAP_SIZE:-}' must be a valid size >= 128M (e.g. 256M, 512M)"
-        errors=$((errors + 1))
-    fi
-    if ! zk_mem_mib="$(kiq_size_to_mib "${ZK_MEMORY_LIMIT:-}")"; then
-        kiq_log_err "ZK_MEMORY_LIMIT='${ZK_MEMORY_LIMIT:-}' must be a valid size (e.g. 512M, 1G)"
-        errors=$((errors + 1))
-    fi
-    if [ -n "$zk_heap_mib" ] && [ -n "$zk_mem_mib" ]; then
-        local min_zk_mem=$((zk_heap_mib + 128))
-        if [ "$zk_mem_mib" -lt "$min_zk_mem" ]; then
-            kiq_log_err "Invalid resource relationship: ZK_MEMORY_LIMIT (${ZK_MEMORY_LIMIT} = ${zk_mem_mib}MiB) must exceed ZK_HEAP_SIZE (${ZK_HEAP_SIZE} = ${zk_heap_mib}MiB) by at least 128MiB"
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "zookeeper" ]; then
+        if ! zk_heap_mib="$(kiq_size_to_mib "${ZK_HEAP_SIZE:-}")" || [ "$zk_heap_mib" -lt 128 ]; then
+            kiq_log_err "ZK_HEAP_SIZE='${ZK_HEAP_SIZE:-}' must be a valid size >= 128M (e.g. 256M, 512M)"
             errors=$((errors + 1))
+        fi
+        if ! zk_mem_mib="$(kiq_size_to_mib "${ZK_MEMORY_LIMIT:-}")"; then
+            kiq_log_err "ZK_MEMORY_LIMIT='${ZK_MEMORY_LIMIT:-}' must be a valid size (e.g. 512M, 1G)"
+            errors=$((errors + 1))
+        fi
+        if [ -n "$zk_heap_mib" ] && [ -n "$zk_mem_mib" ]; then
+            local min_zk_mem=$((zk_heap_mib + 128))
+            if [ "$zk_mem_mib" -lt "$min_zk_mem" ]; then
+                kiq_log_err "Invalid resource relationship: ZK_MEMORY_LIMIT (${ZK_MEMORY_LIMIT} = ${zk_mem_mib}MiB) must exceed ZK_HEAP_SIZE (${ZK_HEAP_SIZE} = ${zk_heap_mib}MiB) by at least 128MiB"
+                errors=$((errors + 1))
+            fi
+        fi
+    else
+        if ! ctrl_heap_mib="$(kiq_size_to_mib "${KRAFT_CONTROLLER_HEAP_SIZE:-}")" || [ "$ctrl_heap_mib" -lt 256 ]; then
+            kiq_log_err "KRAFT_CONTROLLER_HEAP_SIZE='${KRAFT_CONTROLLER_HEAP_SIZE:-}' must be a valid size >= 256M (e.g. 512M, 1G, 2G)"
+            errors=$((errors + 1))
+        fi
+        if ! ctrl_mem_mib="$(kiq_size_to_mib "${KRAFT_CONTROLLER_MEMORY_LIMIT:-}")"; then
+            kiq_log_err "KRAFT_CONTROLLER_MEMORY_LIMIT='${KRAFT_CONTROLLER_MEMORY_LIMIT:-}' must be a valid size (e.g. 1G, 2G, 4G)"
+            errors=$((errors + 1))
+        fi
+        if [ -n "$ctrl_heap_mib" ] && [ -n "$ctrl_mem_mib" ]; then
+            local min_ctrl_mem=$((ctrl_heap_mib + 256))
+            if [ "$ctrl_mem_mib" -lt "$min_ctrl_mem" ]; then
+                kiq_log_err "Invalid resource relationship: KRAFT_CONTROLLER_MEMORY_LIMIT (${KRAFT_CONTROLLER_MEMORY_LIMIT} = ${ctrl_mem_mib}MiB) must exceed KRAFT_CONTROLLER_HEAP_SIZE (${KRAFT_CONTROLLER_HEAP_SIZE} = ${ctrl_heap_mib}MiB) by at least 256MiB for JVM native/off-heap overhead"
+                errors=$((errors + 1))
+            fi
         fi
     fi
 
@@ -722,8 +889,11 @@ kiq_validate_config() {
     fi
 
     # CPU limits
-    local c_var c_val
-    for c_var in KAFKA_CPU_LIMIT ZK_CPU_LIMIT KAFKA_UI_CPU_LIMIT JMX_EXPORTER_CPU_LIMIT; do
+    local c_var c_val cpu_vars="KAFKA_CPU_LIMIT ZK_CPU_LIMIT KAFKA_UI_CPU_LIMIT JMX_EXPORTER_CPU_LIMIT"
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ]; then
+        cpu_vars="KAFKA_CPU_LIMIT KRAFT_CONTROLLER_CPU_LIMIT KAFKA_UI_CPU_LIMIT JMX_EXPORTER_CPU_LIMIT"
+    fi
+    for c_var in $cpu_vars; do
         c_val="${!c_var:-}"
         if ! kiq_is_positive_decimal "$c_val"; then
             kiq_log_err "${c_var}='${c_val}' must be a positive number"
@@ -732,12 +902,19 @@ kiq_validate_config() {
     done
 
     # Timeout & preflight integer validations
-    local t_var t_val
-    for t_var in \
-        COMPOSE_UP_TIMEOUT_SECONDS \
-        ZK_STARTUP_TIMEOUT_SECONDS KAFKA_STARTUP_TIMEOUT_SECONDS \
-        READINESS_PROBE_TIMEOUT_SECONDS READINESS_POLL_INTERVAL_SECONDS \
-        COMMAND_TIMEOUT_SECONDS PREFLIGHT_WARN_DISK_GB PREFLIGHT_MIN_DISK_GB; do
+    local t_var t_val timeout_vars="COMPOSE_UP_TIMEOUT_SECONDS ZK_STARTUP_TIMEOUT_SECONDS KAFKA_STARTUP_TIMEOUT_SECONDS READINESS_PROBE_TIMEOUT_SECONDS READINESS_POLL_INTERVAL_SECONDS COMMAND_TIMEOUT_SECONDS PREFLIGHT_WARN_DISK_GB PREFLIGHT_MIN_DISK_GB"
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ]; then
+        timeout_vars="COMPOSE_UP_TIMEOUT_SECONDS KRAFT_CONTROLLER_STARTUP_TIMEOUT_SECONDS KAFKA_STARTUP_TIMEOUT_SECONDS READINESS_PROBE_TIMEOUT_SECONDS READINESS_POLL_INTERVAL_SECONDS COMMAND_TIMEOUT_SECONDS PREFLIGHT_WARN_DISK_GB PREFLIGHT_MIN_DISK_GB"
+        if ! [[ "${KRAFT_QUORUM_MAX_LAG:-}" =~ ^[0-9]+$ ]]; then
+            kiq_log_err "KRAFT_QUORUM_MAX_LAG='${KRAFT_QUORUM_MAX_LAG:-}' must be a non-negative integer"
+            errors=$((errors + 1))
+        fi
+        if ! [[ "${KRAFT_QUORUM_MAX_LAG_TIME_MS:-}" =~ ^[0-9]+$ ]] || [ "${KRAFT_QUORUM_MAX_LAG_TIME_MS:-0}" -lt 1000 ]; then
+            kiq_log_err "KRAFT_QUORUM_MAX_LAG_TIME_MS='${KRAFT_QUORUM_MAX_LAG_TIME_MS:-}' must be an integer >= 1000"
+            errors=$((errors + 1))
+        fi
+    fi
+    for t_var in $timeout_vars; do
         t_val="${!t_var:-}"
         if ! [[ "$t_val" =~ ^[0-9]+$ ]] || [ "$t_val" -lt 1 ]; then
             kiq_log_err "${t_var}='${t_val}' must be a positive integer"
@@ -920,12 +1097,25 @@ kiq_compose_timeout() {
     fi
 }
 
-# Verify that project identity is unambiguous and does not collide with another working dir (R03, R12)
+# Compute sanitized persistent identity record path for a daemon + project (WP02.4)
+kiq_kraft_identity_dir() {
+    local daemon_id="$1"
+    local base_dir="${KIQ_STATE_DIR:-${HOME:-/tmp}/.kiq}/identities"
+    local safe_daemon
+    safe_daemon="$(printf "%s" "$daemon_id" | tr -cd 'A-Za-z0-9._-')"
+    [ -z "$safe_daemon" ] && safe_daemon="unknown-daemon"
+    printf "%s/%s\n" "$base_dir" "$safe_daemon"
+}
+
+kiq_kraft_identity_file() {
+    local daemon_id="$1"
+    local project="$2"
+    printf "%s/%s.json\n" "$(kiq_kraft_identity_dir "$daemon_id")" "$project"
+}
+
+# Verify that project identity is unambiguous and does not collide with another working dir
+# or the opposite runtime mode (R03, R12, WP02.3, WP02.9).
 # Usage: kiq_verify_project_identity [strict]
-# In "strict" mode (used by destructive purge):
-#   - Disallows ALLOW_CROSS_DIR_PROJECT bypass
-#   - Rejects existing containers lacking com.docker.compose.project.working_dir
-#   - Distinguishes absent network from failed network ls / inspect (fail-closed)
 kiq_verify_project_identity() {
     local mode="${1:-standard}"
 
@@ -938,21 +1128,51 @@ kiq_verify_project_identity() {
     if ! existing_rows="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
         ps -a \
             --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
-            --format '{{.ID}}|{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null)"; then
+            --format '{{.ID}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.kiq.runtime"}}|{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null)"; then
         kiq_log_err "Failed to query Docker daemon for project '${COMPOSE_PROJECT_NAME}' ownership"
         return 1
     fi
 
     KIQ_VERIFIED_PROJECT_CONTAINERS=0
-    local row cid dir_line
+    local row cid dir_line svc_label rt_label cfg_label
     while IFS= read -r row; do
         [ -z "$row" ] && continue
-        IFS='|' read -r cid dir_line <<< "$row"
+        cid=""; dir_line=""; svc_label=""; rt_label=""; cfg_label=""
+        IFS='|' read -r cid dir_line svc_label rt_label cfg_label <<< "$row"
         # Backward compatibility for mocks that emit only a working_dir string without '|'
         if [ "$row" = "$cid" ]; then
             dir_line="$row"
             cid="unknown"
         fi
+        # Cross-mode container guard (WP02.3, WP02.9, KU07)
+        if [ -n "$rt_label" ] && [ "$rt_label" != "${KAFKA_RUNTIME:-zookeeper}" ]; then
+            kiq_log_err "Cross-mode conflict: project '${COMPOSE_PROJECT_NAME}' has container '${cid}' belonging to runtime '${rt_label}', not '${KAFKA_RUNTIME:-zookeeper}'"
+            return 1
+        fi
+        if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ]; then
+            case "$svc_label" in
+                zookeeper-*)
+                    kiq_log_err "Cross-mode conflict: KRaft operation refused because project '${COMPOSE_PROJECT_NAME}' contains legacy ZooKeeper service '${svc_label}' (${cid})"
+                    return 1
+                    ;;
+            esac
+            if [ -n "$cfg_label" ] && [[ "$cfg_label" == *"docker-compose.yml"* ]] && [[ "$cfg_label" != *"docker-compose.kraft.yml"* ]]; then
+                kiq_log_err "Cross-mode conflict: KRaft operation refused because project '${COMPOSE_PROJECT_NAME}' container '${cid}' uses legacy Compose file '${cfg_label}'"
+                return 1
+            fi
+        else
+            case "$svc_label" in
+                kafka-controller-*)
+                    kiq_log_err "Cross-mode conflict: ZooKeeper operation refused because project '${COMPOSE_PROJECT_NAME}' contains KRaft controller service '${svc_label}' (${cid})"
+                    return 1
+                    ;;
+            esac
+            if [ -n "$cfg_label" ] && [[ "$cfg_label" == *"docker-compose.kraft.yml"* ]]; then
+                kiq_log_err "Cross-mode conflict: ZooKeeper operation refused because project '${COMPOSE_PROJECT_NAME}' container '${cid}' uses KRaft Compose file '${cfg_label}'"
+                return 1
+            fi
+        fi
+
         if [ -z "$dir_line" ]; then
             if [ "$mode" = "strict" ]; then
                 kiq_log_err "Project identity ambiguous: container '${cid}' for project '${COMPOSE_PROJECT_NAME}' is missing com.docker.compose.project.working_dir label"
@@ -970,6 +1190,35 @@ kiq_verify_project_identity() {
             KIQ_VERIFIED_PROJECT_CONTAINERS=$((KIQ_VERIFIED_PROJECT_CONTAINERS + 1))
         fi
     done <<< "$existing_rows"
+
+    # Cross-mode persistent volume guard (detects collisions even after `down` removed containers) (WP02.3, KU08, R03)
+    # Fail closed on volume enumeration errors in BOTH standard and strict modes.
+    local all_vols=""
+    if ! all_vols="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume ls --format '{{.Name}}' 2>/dev/null)"; then
+        kiq_log_err "Ownership check aborted (fail-closed): failed to list Docker volumes for cross-mode verification"
+        return 1
+    fi
+    local fkey fvol
+    for fkey in ${KIQ_FOREIGN_VOLUME_KEYS:-}; do
+        fvol="${COMPOSE_PROJECT_NAME}_${fkey}"
+        if printf "%s\n" "$all_vols" | awk -v v="$fvol" '$0 == v {found=1; exit} END {exit found ? 0 : 1}'; then
+            kiq_log_err "Cross-mode volume collision: project '${COMPOSE_PROJECT_NAME}' has foreign-mode volume '${fvol}' incompatible with KAFKA_RUNTIME='${KAFKA_RUNTIME:-zookeeper}'"
+            return 1
+        fi
+    done
+
+    # Cross-mode persistent KRaft identity record guard (reject legacy ZooKeeper targeting a KRaft project)
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "zookeeper" ]; then
+        local cur_did=""
+        if cur_did="$(kiq_get_docker_daemon_id 2>/dev/null)"; then
+            local kraft_id_file
+            kraft_id_file="$(kiq_kraft_identity_file "$cur_did" "$COMPOSE_PROJECT_NAME")"
+            if [ -e "$kraft_id_file" ] || [ -L "$kraft_id_file" ]; then
+                kiq_log_err "Cross-mode identity conflict: project '${COMPOSE_PROJECT_NAME}' on daemon '${cur_did}' has a persisted KRaft cluster identity (${kraft_id_file}); refusing ZooKeeper operation"
+                return 1
+            fi
+        fi
+    fi
 
     # In strict mode, distinguish absent network from failed network ls / inspect (R12)
     if [ "$mode" = "strict" ]; then
@@ -1030,7 +1279,7 @@ kiq_verify_run_manifest() {
     fi
     python3 -c '
 import json, sys
-path, exp_run, exp_proj, exp_root, cur_daemon = sys.argv[1:6]
+path, exp_run, exp_proj, exp_root, cur_daemon, exp_runtime = sys.argv[1:7]
 try:
     with open(path) as f:
         data = json.load(f)
@@ -1062,27 +1311,32 @@ if not isinstance(actual_daemon, str) or not actual_daemon.strip():
 if actual_daemon.strip() != cur_daemon:
     print(f"manifest docker_daemon_id mismatch: manifest={actual_daemon.strip()} != current={cur_daemon}", file=sys.stderr)
     sys.exit(1)
-' "$manifest_path" "$expected_run_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT" "$current_daemon_id"
+actual_rt = data.get("runtime_mode")
+if actual_rt is not None and actual_rt != exp_runtime:
+    print(f"manifest runtime_mode mismatch: manifest={actual_rt} != current={exp_runtime}", file=sys.stderr)
+    sys.exit(1)
+' "$manifest_path" "$expected_run_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT" "$current_daemon_id" "${KAFKA_RUNTIME:-zookeeper}"
 }
 
-# Verify a single volume is strictly owned by this project (fail-closed on inspect errors) (R03)
+# Verify a single volume is strictly owned by this project and runtime mode (R03, WP02.9)
 kiq_is_owned_volume() {
     local vol="$1"
-    local inspect_out proj_label key_label workdir_label
+    local inspect_out proj_label key_label workdir_label rt_label
 
     if ! inspect_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume inspect \
-        -f '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}|{{index .Labels "com.docker.compose.project.working_dir"}}' \
+        -f '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}|{{index .Labels "com.docker.compose.project.working_dir"}}|{{index .Labels "com.kiq.runtime"}}' \
         "$vol" 2>/dev/null)"; then
         return 1
     fi
 
-    IFS='|' read -r proj_label key_label workdir_label <<< "$inspect_out"
+    proj_label=""; key_label=""; workdir_label=""; rt_label=""
+    IFS='|' read -r proj_label key_label workdir_label rt_label <<< "$inspect_out"
 
     # Must carry exact project label
     if [ "$proj_label" != "$COMPOSE_PROJECT_NAME" ]; then
         return 1
     fi
-    # Must match expected volume key in KIQ-PR01 schema
+    # Must match expected volume key for the active runtime mode
     case " ${KIQ_EXPECTED_VOLUME_KEYS} " in
         *" ${key_label} "*) ;;
         *) return 1 ;;
@@ -1093,6 +1347,10 @@ kiq_is_owned_volume() {
     fi
     # If working_dir label exists on volume, it must match KIQ_REPO_ROOT
     if [ -n "$workdir_label" ] && [ "$workdir_label" != "$KIQ_REPO_ROOT" ]; then
+        return 1
+    fi
+    # If runtime label exists on volume, it must match active KAFKA_RUNTIME
+    if [ -n "$rt_label" ] && [ "$rt_label" != "${KAFKA_RUNTIME:-zookeeper}" ]; then
         return 1
     fi
     return 0
@@ -1171,12 +1429,24 @@ kiq_project_network_name() {
 
 # Print active runtime context summary (never prints credentials)
 kiq_print_context_summary() {
+    printf "Runtime Mode:    %s\n" "${KAFKA_RUNTIME:-zookeeper}"
     printf "Project:         %s\n" "$COMPOSE_PROJECT_NAME"
     printf "Repo Root:       %s\n" "$KIQ_REPO_ROOT"
     printf "Compose File:    %s\n" "$KIQ_COMPOSE_FILE"
     printf "Compose CLI:     %s (%s)\n" "${KIQ_COMPOSE_MODE:-uninitialized}" "${KIQ_COMPOSE_VERSION:-unknown}"
     printf "Docker Context:  %s\n" "${DOCKER_CONTEXT:-$(kiq_docker context show 2>/dev/null || echo 'unknown')}"
-    printf "Kafka Baseline:  %s (profile: %s, heap: %s, limit: %s)\n" "$KAFKA_VERSION" "$RESOURCE_PROFILE" "$KAFKA_HEAP_SIZE" "$KAFKA_MEMORY_LIMIT"
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ]; then
+        printf "Kafka Baseline:  %s (KRaft; profile: %s, broker heap/mem: %s/%s, controller heap/mem: %s/%s)\n" \
+            "$KIQ_EFFECTIVE_KAFKA_VERSION" "$RESOURCE_PROFILE" \
+            "$KAFKA_HEAP_SIZE" "$KAFKA_MEMORY_LIMIT" \
+            "$KRAFT_CONTROLLER_HEAP_SIZE" "$KRAFT_CONTROLLER_MEMORY_LIMIT"
+        if [ -n "${KRAFT_CLUSTER_ID:-}" ]; then
+            printf "Cluster ID:      %s\n" "$KRAFT_CLUSTER_ID"
+        fi
+    else
+        printf "Kafka Baseline:  %s (ZooKeeper; profile: %s, heap: %s, limit: %s)\n" \
+            "$KIQ_EFFECTIVE_KAFKA_VERSION" "$RESOURCE_PROFILE" "$KAFKA_HEAP_SIZE" "$KAFKA_MEMORY_LIMIT"
+    fi
     printf "External Hosts:  %s:%s, %s:%s, %s:%s (bind: %s)\n" \
         "$EXTERNAL_KAFKA_1_HOST" "$EXTERNAL_KAFKA_1_PORT" \
         "$EXTERNAL_KAFKA_2_HOST" "$EXTERNAL_KAFKA_2_PORT" \

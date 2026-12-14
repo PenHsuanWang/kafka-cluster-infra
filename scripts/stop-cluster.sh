@@ -1,21 +1,28 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# KIQ-PR01 Safe Lifecycle Management (stop / down / purge)
+# KIQ Safe Lifecycle Management (stop / restart / down / purge)
+# (PR01 + PR02 + PR02-FIX01 R01/R08 + PR02-FIX02 R10/R11)
 #
 # Operations:
-#   stop   (default) - Stop project containers; preserve containers & data volumes
-#   down             - Remove project containers & network; preserve data volumes
-#   purge            - Explicit destructive removal of verified project-owned volumes
-#                      ONLY. Requires --confirm-project <exact COMPOSE_PROJECT_NAME>
-#                      (or CONFIRM_PROJECT=<exact COMPOSE_PROJECT_NAME>).
+#   stop    (default) - Stop project containers gracefully; preserve containers & volumes
+#   restart           - Safely restart project containers (in KRaft mode: acquires
+#                       exclusive lifecycle lock, verifies all 6 volumes & Cluster ID,
+#                       performs fail-closed ordered stop brokers -> controllers, then
+#                       restarts with KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false)
+#   down              - Remove project containers & network; preserve data volumes
+#   purge             - Explicit destructive removal of verified project-owned volumes
+#                       ONLY. Requires --confirm-project <exact COMPOSE_PROJECT_NAME>
+#                       (or CONFIRM_PROJECT=<exact COMPOSE_PROJECT_NAME>).
 #
-# Safety guarantees (R03):
+# Safety guarantees (R03, R10, R11):
 #   - Non-interactive (automation-friendly; never prompts on stdin)
-#   - stop and down NEVER pass -v / --volumes
-#   - purge fails closed on Compose config failure, volume enumeration/inspect
-#     failure, external/shared/ambiguous volumes, cross-dir project mismatch
-#     (no bypass allowed), or unrelated container references BEFORE any mutation
-#   - Partial volume removal failures are reported explicitly with remaining targets
+#   - stop, restart, and down NEVER pass -v / --volumes
+#   - KRaft mutations serialize on one daemon+project-scoped exclusive lock
+#   - purge validates persisted KRaft identity ownership BEFORE any destructive
+#     mutation and revalidates ownership right before volume deletion
+#   - Ordered KRaft shutdown skips never-started optional auxiliary services,
+#     never suppresses required broker/controller stop failures, and aborts
+#     before stopping controllers if broker stop fails
 # ==============================================================================
 
 set -euo pipefail
@@ -23,28 +30,49 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/kraft-storage.sh
+. "${SCRIPT_DIR}/lib/kraft-storage.sh"
+
+_STOP_LOCK_RELEASED=false
+on_stop_exit() {
+    local rc=$?
+    if [ "${_STOP_LOCK_RELEASED:-false}" = "true" ]; then
+        return 0
+    fi
+    _STOP_LOCK_RELEASED=true
+    if ! kiq_kraft_release_lifecycle_lock; then
+        if [ "$rc" -eq 0 ]; then
+            exit 1
+        fi
+    fi
+}
+trap 'on_stop_exit' EXIT
 
 ACTION="stop"
 CONFIRM_ARG="${CONFIRM_PROJECT:-}"
 CONFIRM_VOLUME_ONLY="${CONFIRM_VOLUME_ONLY:-false}"
 RUN_MANIFEST_ARG="${KIQ_RUN_MANIFEST_FILE:-}"
 RUN_ID_ARG="${KIQ_RUN_ID:-}"
+RESTART_CORE_ONLY=false
 
 if [ "$#" -gt 0 ]; then
     case "$1" in
-        stop|down|purge)
+        stop|restart|down|purge)
             ACTION="$1"
             shift
             ;;
         -h|--help)
             cat <<'EOF'
-Usage: scripts/stop-cluster.sh [stop|down|purge] [--confirm-project <project>]
+Usage: scripts/stop-cluster.sh [stop|restart|down|purge] [--confirm-project <project>] [--core-only]
 
 Actions:
-  stop   Stop project containers gracefully; preserve containers and data volumes (default)
-  down   Remove project containers and network; preserve all persistent data volumes
-  purge  Destructively remove ONLY verified project-owned persistent data volumes.
-         Requires --confirm-project <exact-COMPOSE_PROJECT_NAME> or CONFIRM_PROJECT env var.
+  stop     Stop project containers gracefully; preserve containers and data volumes (default)
+  restart  Safely restart project containers (in KRaft mode, acquires lifecycle lock, verifies
+           all 6 volumes & Cluster ID, performs fail-closed ordered stop brokers -> controllers,
+           then restarts with KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false)
+  down     Remove project containers and network; preserve all persistent data volumes
+  purge    Destructively remove ONLY verified project-owned persistent data volumes.
+           Requires --confirm-project <exact-COMPOSE_PROJECT_NAME> or CONFIRM_PROJECT env var.
 EOF
             exit 0
             ;;
@@ -72,9 +100,13 @@ while [ "$#" -gt 0 ]; do
             RUN_ID_ARG="$2"
             shift 2
             ;;
+        --core-only)
+            RESTART_CORE_ONLY=true
+            shift
+            ;;
         -h|--help)
             cat <<'EOF'
-Usage: scripts/stop-cluster.sh [stop|down|purge] [--confirm-project <project>] [--confirm-volume-only]
+Usage: scripts/stop-cluster.sh [stop|restart|down|purge] [--confirm-project <project>] [--confirm-volume-only] [--core-only]
 EOF
             exit 0
             ;;
@@ -89,10 +121,121 @@ kiq_load_runtime_config
 kiq_validate_config
 kiq_detect_compose_cmd
 
+# Acquire shared daemon+project-scoped exclusive lifecycle lock BEFORE mandatory
+# ownership checks and runtime mutation for BOTH zookeeper and kraft modes (R10, F01).
+acquire_lifecycle_lock() {
+    local op="$1"
+    local daemon_id=""
+    if ! daemon_id="$(kiq_get_docker_daemon_id)"; then
+        kiq_log_err "Lifecycle '${op}' (${KAFKA_RUNTIME}) aborted (fail-closed): cannot query Docker daemon identity to acquire lifecycle lock"
+        return 1
+    fi
+    _KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT="true"
+    if ! kiq_kraft_acquire_lifecycle_lock "$daemon_id" "$COMPOSE_PROJECT_NAME" "$op"; then
+        kiq_log_err "Lifecycle '${op}' (${KAFKA_RUNTIME}) aborted (fail-closed): unable to acquire lifecycle lock for project '${COMPOSE_PROJECT_NAME}'"
+        return 1
+    fi
+    return 0
+}
+
+# Fail-closed ordered KRaft shutdown (R11):
+#   Stage 1: Stop only optional auxiliary services that actually exist/are running
+#            (never fails when core-only deployment has no auxiliary containers).
+#   Stage 2: Stop running/existing Kafka brokers (kafka-1..3) while controller
+#            quorum is still up. On failure/timeout, ABORT immediately without
+#            stopping controllers and preserve full diagnostic output.
+#   Stage 3: Stop running/existing KRaft controllers (kafka-controller-1..3).
+#            On failure/timeout, preserve diagnostics and return exact nonzero exit.
+# Sets KIQ_STOP_SAW_AUX_CONTAINERS=true|false for caller awareness.
+KIQ_STOP_SAW_AUX_CONTAINERS="false"
+kiq_stop_kraft_ordered() {
+    local ps_rows=""
+    if ! ps_rows="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps -a \
+        --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+        --format '{{.Label "com.docker.compose.service"}}|{{.State}}' 2>&1)"; then
+        kiq_log_err "Ordered KRaft shutdown aborted: failed to query project containers: ${ps_rows}"
+        return 1
+    fi
+
+    local running_aux=""
+    local any_aux="false"
+    local running_brokers=""
+    local running_controllers=""
+    local svc state
+
+    for svc in $KIQ_AUX_SERVICES; do
+        state="$(printf "%s\n" "$ps_rows" | awk -F'|' -v s="$svc" '$1 == s {print $2; exit}')"
+        if [ -n "$state" ]; then
+            any_aux="true"
+            if [ "$state" = "running" ] || [ "$state" = "restarting" ] || [ "$state" = "paused" ]; then
+                running_aux="${running_aux} ${svc}"
+            fi
+        fi
+    done
+    KIQ_STOP_SAW_AUX_CONTAINERS="$any_aux"
+
+    for svc in $KIQ_KAFKA_SERVICES; do
+        state="$(printf "%s\n" "$ps_rows" | awk -F'|' -v s="$svc" '$1 == s {print $2; exit}')"
+        if [ "$state" = "running" ] || [ "$state" = "restarting" ] || [ "$state" = "paused" ]; then
+            running_brokers="${running_brokers} ${svc}"
+        fi
+    done
+
+    for svc in $KIQ_KRAFT_CONTROLLER_SERVICES; do
+        state="$(printf "%s\n" "$ps_rows" | awk -F'|' -v s="$svc" '$1 == s {print $2; exit}')"
+        if [ "$state" = "running" ] || [ "$state" = "restarting" ] || [ "$state" = "paused" ]; then
+            running_controllers="${running_controllers} ${svc}"
+        fi
+    done
+
+    # Stage 1: Optional auxiliary services (only if actually running)
+    if [ -n "$running_aux" ]; then
+        local aux_out="" aux_rc=0
+        # shellcheck disable=SC2086
+        aux_out="$(kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop $running_aux 2>&1)" || aux_rc=$?
+        if [ "$aux_rc" -ne 0 ]; then
+            kiq_log_warn "Optional auxiliary service stop returned exit=${aux_rc} (${running_aux# }): ${aux_out}"
+        fi
+    fi
+
+    # Stage 2: Required Kafka brokers (fail-closed; abort before controllers if stop fails!)
+    if [ -n "$running_brokers" ]; then
+        local brk_out="" brk_rc=0
+        # shellcheck disable=SC2086
+        brk_out="$(kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop $running_brokers 2>&1)" || brk_rc=$?
+        if [ "$brk_rc" -ne 0 ]; then
+            kiq_log_err "Ordered KRaft shutdown FAILED at stage 'broker_stop' (exit=${brk_rc}) for services:${running_brokers}"
+            if [ -n "$brk_out" ]; then
+                printf "%s\n" "$brk_out" >&2
+            fi
+            kiq_log_err "Aborting ordered shutdown before stopping controllers to preserve diagnostic state and prevent unsafe quorum interruption."
+            return "$brk_rc"
+        fi
+    fi
+
+    # Stage 3: Required KRaft controllers (only reached if broker stop succeeded; fail-closed)
+    if [ -n "$running_controllers" ]; then
+        local ctrl_out="" ctrl_rc=0
+        # shellcheck disable=SC2086
+        ctrl_out="$(kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop $running_controllers 2>&1)" || ctrl_rc=$?
+        if [ "$ctrl_rc" -ne 0 ]; then
+            kiq_log_err "Ordered KRaft shutdown FAILED at stage 'controller_stop' (exit=${ctrl_rc}) for services:${running_controllers}"
+            if [ -n "$ctrl_out" ]; then
+                printf "%s\n" "$ctrl_out" >&2
+            fi
+            kiq_log_err "Aborting lifecycle operation; inspect controller container logs and state before retrying."
+            return "$ctrl_rc"
+        fi
+    fi
+
+    return 0
+}
+
 case "$ACTION" in
     stop)
+        acquire_lifecycle_lock "stop" || exit 1
         kiq_verify_project_identity standard
-        kiq_log_info "=== Stopping Kafka Cluster (project: ${COMPOSE_PROJECT_NAME}) ==="
+        kiq_log_info "=== Stopping Kafka Cluster (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}) ==="
         if ! running_ids="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps \
             --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
             --format '{{.ID}}' 2>&1)"; then
@@ -103,14 +246,67 @@ case "$ACTION" in
             kiq_log_ok "No running containers for project '${COMPOSE_PROJECT_NAME}' (data volumes preserved)"
             exit 0
         fi
-        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            stop_rc=0
+            kiq_stop_kraft_ordered || stop_rc=$?
+            if [ "$stop_rc" -ne 0 ]; then
+                exit "$stop_rc"
+            fi
+        else
+            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop
+        fi
         kiq_log_ok "All services stopped for project '${COMPOSE_PROJECT_NAME}' (containers and data volumes preserved)"
         ;;
 
-    down)
+    restart)
+        acquire_lifecycle_lock "restart" || exit 1
         kiq_verify_project_identity standard
-        kiq_log_info "=== Removing Containers & Network (project: ${COMPOSE_PROJECT_NAME}, volumes PRESERVED) ==="
-        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down --remove-orphans
+        kiq_log_info "=== Safe Restart (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}, core_only: ${RESTART_CORE_ONLY}) ==="
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            # Full 6-volume identity & metadata audit BEFORE mutating any container (R01, R10)
+            if ! kiq_kraft_prepare_identity_and_storage --require-initialized; then
+                kiq_log_err "KRaft restart aborted (fail-closed): storage identity verification failed"
+                exit 1
+            fi
+            # Fail-closed ordered stop (brokers before controllers; aborts on failure, R11)
+            stop_rc=0
+            kiq_stop_kraft_ordered || stop_rc=$?
+            if [ "$stop_rc" -ne 0 ]; then
+                kiq_log_err "KRaft restart aborted (fail-closed): ordered shutdown failed (exit=${stop_rc}); start-cluster.sh not invoked"
+                exit "$stop_rc"
+            fi
+            # Nested start-cluster.sh re-enters the parent's verified lifecycle lock (R10, F01)
+            if [ "$RESTART_CORE_ONLY" = "true" ]; then
+                KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false "${SCRIPT_DIR}/start-cluster.sh" --core-only
+            else
+                KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false "${SCRIPT_DIR}/start-cluster.sh"
+            fi
+        else
+            if [ "$RESTART_CORE_ONLY" = "true" ]; then
+                # Restart ONLY required ZooKeeper + Kafka broker services; never require/start aux (F02)
+                # shellcheck disable=SC2086
+                kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" restart $KIQ_REQUIRED_SERVICES
+            else
+                kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" restart
+            fi
+            kiq_log_ok "Restart complete for project '${COMPOSE_PROJECT_NAME}' (core_only=${RESTART_CORE_ONLY}, data volumes preserved)"
+        fi
+        ;;
+
+    down)
+        acquire_lifecycle_lock "down" || exit 1
+        kiq_verify_project_identity standard
+        kiq_log_info "=== Removing Containers & Network (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}, volumes PRESERVED) ==="
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            stop_rc=0
+            kiq_stop_kraft_ordered || stop_rc=$?
+            if [ "$stop_rc" -ne 0 ]; then
+                kiq_log_err "KRaft down aborted (fail-closed): ordered shutdown failed (exit=${stop_rc})"
+                exit "$stop_rc"
+            fi
+        fi
+        # Do NOT pass --remove-orphans (WP02.3: never silently remove foreign-mode containers)
+        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down
         kiq_log_ok "Project containers and network removed; persistent data volumes preserved"
         ;;
 
@@ -127,9 +323,22 @@ case "$ACTION" in
             exit 1
         fi
 
+        # 0. Acquire shared daemon+project exclusive lifecycle lock BEFORE ownership checks & mutation (R10, F01)
+        acquire_lifecycle_lock "purge" || exit 1
+
         # 1. Strict project identity verification (disallows ALLOW_CROSS_DIR_PROJECT bypass,
         # rejects missing working_dir container labels, and distinguishes absent network from failed inspect)
         kiq_verify_project_identity strict
+
+        # 1b. Pre-mutation persisted KRaft identity record ownership verification (R10):
+        # Reject mismatched checkout, daemon, project, runtime mode, or unreadable/corrupt
+        # identity record BEFORE any container removal or volume deletion occurs!
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            if ! kiq_kraft_verify_identity_record_ownership; then
+                kiq_log_err "Purge aborted (fail-closed): persisted KRaft identity ownership check failed before mutation (zero destructive operations performed)"
+                exit 1
+            fi
+        fi
 
         # If a run manifest or run ID was supplied (integration-test cleanup), validate it strictly (R12)
         MANIFEST_VERIFIED=false
@@ -236,10 +445,28 @@ for name, spec in vols.items():
             done <<< "$owned_vols"
         fi
 
-        # 5. Remove project containers and network WITHOUT -v (bounded)
-        if ! kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down --remove-orphans; then
+        # 5. Remove project containers and network WITHOUT -v or --remove-orphans (bounded)
+        if ! kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down; then
             kiq_log_err "Purge aborted: failed to bring down project containers/network before volume deletion"
             exit 1
+        fi
+
+        # 5b. Revalidate cross-mode ownership, persisted identity, & run manifest right before volume deletion (R10, F01)
+        if ! kiq_verify_project_identity strict; then
+            kiq_log_err "Purge aborted before volume deletion (fail-closed): cross-mode project ownership revalidation failed"
+            exit 1
+        fi
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            if ! kiq_kraft_verify_identity_record_ownership; then
+                kiq_log_err "Purge aborted before volume deletion (fail-closed): persisted KRaft identity ownership revalidation failed"
+                exit 1
+            fi
+        fi
+        if [ "$MANIFEST_VERIFIED" = "true" ]; then
+            if ! kiq_verify_run_manifest "$RUN_MANIFEST_ARG" "$RUN_ID_ARG"; then
+                kiq_log_err "Purge aborted before volume deletion (fail-closed): run manifest ownership revalidation failed"
+                exit 1
+            fi
         fi
 
         # 6. Remove ONLY explicitly verified owned volumes one by one; report partial failures explicitly
@@ -253,6 +480,12 @@ for name, spec in vols.items():
                 [ -z "$v" ] && continue
                 if ! kiq_is_owned_volume "$v"; then
                     kiq_log_err "Refusing to remove volume '${v}': ownership check failed during execution"
+                    failed_vols="${failed_vols} ${v}"
+                    failed_count=$((failed_count + 1))
+                    continue
+                fi
+                if ! kiq_verify_volume_not_referenced_by_others "$v"; then
+                    kiq_log_err "Refusing to remove volume '${v}': unrelated container reference detected during execution"
                     failed_vols="${failed_vols} ${v}"
                     failed_count=$((failed_count + 1))
                     continue
@@ -273,6 +506,22 @@ for name, spec in vols.items():
             exit 1
         fi
 
-        kiq_log_ok "Purge complete for project '${COMPOSE_PROJECT_NAME}' (${removed_count} owned volume(s) removed; unrelated resources untouched)"
+        # 7. Remove persisted KRaft identity record ONLY after all verified KRaft volumes are deleted (R08, R10)
+        # Fail closed on daemon ID query error, ownership mismatch, or file removal error!
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            if ! kiq_kraft_remove_identity_record; then
+                kiq_log_err "PARTIAL PURGE FAILURE for project '${COMPOSE_PROJECT_NAME}': removed=${removed_count} volume(s), but persisted KRaft identity record cleanup failed (evidence preserved)"
+                exit 1
+            fi
+        fi
+
+        # 8. Explicitly release lifecycle lock and propagate any release failure (R10)
+        _STOP_LOCK_RELEASED=true
+        if ! kiq_kraft_release_lifecycle_lock; then
+            kiq_log_err "PARTIAL PURGE FAILURE for project '${COMPOSE_PROJECT_NAME}': volumes and identity cleaned, but lifecycle lock release failed (manual recovery required)"
+            exit 1
+        fi
+
+        kiq_log_ok "Purge complete for project '${COMPOSE_PROJECT_NAME}' (runtime=${KAFKA_RUNTIME}, ${removed_count} owned volume(s) removed; unrelated resources untouched)"
         ;;
 esac

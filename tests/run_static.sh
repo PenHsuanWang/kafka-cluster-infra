@@ -38,7 +38,9 @@ fi
 
 # 2. Bash syntax check on all repository shell scripts
 SHELL_SCRIPTS=(
+    config/kraft/guarded-entrypoint.sh
     scripts/lib/runtime.sh
+    scripts/lib/kraft-storage.sh
     scripts/compose.sh
     scripts/preflight.sh
     scripts/start-cluster.sh
@@ -52,7 +54,11 @@ SHELL_SCRIPTS=(
     tests/unit/run_unit_tests.sh
     tests/unit/run_review_fix_tests.sh
     tests/unit/run_review_fix02_tests.sh
+    tests/unit/run_kraft_unit_tests.sh
+    tests/unit/run_kraft_review_fix_tests.sh
+    tests/unit/run_kraft_review_fix02_tests.sh
     tests/integration/run_integration_tests.sh
+    tests/integration/run_kraft_integration_tests.sh
 )
 
 SYNTAX_ERR=0
@@ -105,18 +111,20 @@ if [ "$PATTERN_ERR" -eq 0 ]; then
     record_pass "T0.4 Confirmed baseline Bash/CLI anti-patterns absent from scripts/"
 fi
 
-# 5. Effective Compose validation
-if ./scripts/compose.sh config --quiet; then
-    record_pass "T0.5 Effective docker-compose.yml validation (docker compose config --quiet)"
+# 5. Effective Compose validation for BOTH legacy ZooKeeper and modern KRaft modes
+if KAFKA_RUNTIME=zookeeper ./scripts/compose.sh config --quiet && KAFKA_RUNTIME=kraft ./scripts/compose.sh config --quiet; then
+    record_pass "T0.5 Effective docker-compose.yml (zookeeper) and docker-compose.kraft.yml (kraft) validated"
 else
-    record_fail "T0.5 Effective docker-compose.yml validation failed"
+    record_fail "T0.5 Effective Compose validation failed for zookeeper or kraft mode"
 fi
 
-# 6. Verify docker-compose.kraft.yml is untouched relative to origin/master
-if git diff --quiet origin/master -- docker-compose.kraft.yml 2>/dev/null; then
-    record_pass "T0.6 Scope guard: docker-compose.kraft.yml unchanged"
+# 6. Legacy preservation & KRaft hygiene guard
+if git diff --quiet origin/master -- docker-compose.yml 2>/dev/null && \
+   ! grep -Eq '^[[:space:]]*container_name:' docker-compose.kraft.yml && \
+   ! grep -q 'MkU3OEVBNTcwNTJENDM2Qk' docker-compose.kraft.yml; then
+    record_pass "T0.6 Scope/hygiene guard: legacy docker-compose.yml preserved; KRaft has no fixed container_name or example Cluster ID"
 else
-    record_fail "T0.6 Scope violation: docker-compose.kraft.yml was modified"
+    record_fail "T0.6 Scope/hygiene guard failed (docker-compose.yml changed, or fixed container_name/example Cluster ID found in docker-compose.kraft.yml)"
 fi
 
 # 7. ShellCheck (if installed; record honestly as BLOCKED/NOT_RUN if unavailable)
