@@ -18,6 +18,9 @@
 #     in ${IT_MANIFEST_DIR:-${TMPDIR:-/tmp}/kiq-pr01-it-manifests} and running:
 #       ./scripts/stop-cluster.sh purge --confirm-project <project> \
 #         --run-manifest <manifest> --run-id <run_id>
+#     Legacy manifests created prior to F01 (lacking docker_daemon_id) are
+#     rejected by --run-manifest; operators must verify the target Docker daemon
+#     manually and recover with --confirm-project <project> --confirm-volume-only.
 #   - R06: Explicit clean-shell initialization & dynamic profile IT14 checks.
 #   - R07 / R15: Structured JSON assertions for NET04, exact drift & restore
 #     verification for IT09, single status per required ID, unauthorized SKIPPED
@@ -184,10 +187,17 @@ verify_fresh_disposable_project() {
         return 2
     fi
 
-    # Atomic exclusive manifest creation (O_CREAT | O_EXCL)
+    # Resolve verified Docker daemon identity BEFORE creating the ownership manifest (F01)
+    local current_daemon_id=""
+    if ! current_daemon_id="$(kiq_get_docker_daemon_id)"; then
+        kiq_log_err "Refusing to create run ownership manifest: unable to establish verified Docker daemon identity"
+        return 2
+    fi
+
+    # Atomic exclusive manifest creation (O_CREAT | O_EXCL) bound to Docker daemon ID (F01)
     if ! python3 -c '
 import json, os, sys
-manifest_path, run_id, project, repo_root, ts = sys.argv[1:6]
+manifest_path, run_id, project, repo_root, daemon_id, ts = sys.argv[1:7]
 flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
 try:
     fd = os.open(manifest_path, flags, 0o600)
@@ -199,10 +209,11 @@ with os.fdopen(fd, "w") as f:
         "run_id": run_id,
         "project": project,
         "repo_root": repo_root,
+        "docker_daemon_id": daemon_id,
         "created_at_utc": ts,
         "owned_by_current_run": True,
     }, f, indent=2)
-' "$MANIFEST_FILE" "$TEST_RUN_ID" "$COMPOSE_PROJECT_NAME" "$REPO_ROOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
+' "$MANIFEST_FILE" "$TEST_RUN_ID" "$COMPOSE_PROJECT_NAME" "$REPO_ROOT" "$current_daemon_id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
         return 2
     fi
 
@@ -660,31 +671,48 @@ fi
 CURRENT_TEST_ID="NET03"
 set_test_status "NET03" "BLOCKED" "Independent remote client VM not attached; run readiness-probe.sh --mode external --expected-cluster-id <id> from a separate VM"
 
-# NET04: Safe live negative connectivity test with structured JSON stage assertions (R15)
+# NET04: Safe live negative connectivity test with client-context pre-verification & structured assertions (R15, F03)
 CURRENT_TEST_ID="NET04"
-net04_bad_ep_rc=0
-net04_bad_ep_json=""
-if net04_bad_ep_json="$("${REPO_ROOT}/scripts/readiness-probe.sh" --mode external \
-    --bootstrap-servers "127.0.0.1:$((EXTERNAL_KAFKA_3_PORT + 500))" \
-    --expected-cluster-id "${CLUSTER_ID:-invalid}" \
-    --json 2>/dev/null)"; then
+
+# Step 1 (F03): Prove the ephemeral Kafka client execution context works for a valid Kafka protocol query
+# BEFORE running the unreachable-endpoint negative test (prevents missing image/tool/Docker errors from passing NET04).
+net04_pre_rc=0
+net04_pre_out=""
+if net04_pre_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" run --rm -i \
+    --network "$(kiq_project_network_name)" \
+    "confluentinc/cp-kafka:${KAFKA_VERSION}" \
+    kafka-broker-api-versions --bootstrap-server "kafka-1:19092" 2>&1)"; then
+    net04_pre_rc=0
+else
+    net04_pre_rc=$?
+fi
+
+if [ "$net04_pre_rc" -ne 0 ] || ! printf "%s\n" "$net04_pre_out" | grep -Eq '\(id:[[:space:]]*1[[:space:]]'; then
+    set_test_status "NET04" "FAIL" "NET04 prerequisite failed: client container could not complete baseline Kafka protocol query (rc=${net04_pre_rc})"
+else
     net04_bad_ep_rc=0
-else
-    net04_bad_ep_rc=$?
-fi
+    net04_bad_ep_json=""
+    if net04_bad_ep_json="$("${REPO_ROOT}/scripts/readiness-probe.sh" --mode docker-net \
+        --bootstrap-servers "127.0.0.1:$((EXTERNAL_KAFKA_3_PORT + 500))" \
+        --expected-cluster-id "${CLUSTER_ID:-invalid}" \
+        --json 2>/dev/null)"; then
+        net04_bad_ep_rc=0
+    else
+        net04_bad_ep_rc=$?
+    fi
 
-net04_bad_cid_rc=0
-net04_bad_cid_json=""
-if net04_bad_cid_json="$("${REPO_ROOT}/scripts/readiness-probe.sh" --mode docker-net \
-    --expected-cluster-id "wrong-cluster-id-${TEST_RUN_ID}" \
-    --json 2>/dev/null)"; then
     net04_bad_cid_rc=0
-else
-    net04_bad_cid_rc=$?
-fi
+    net04_bad_cid_json=""
+    if net04_bad_cid_json="$("${REPO_ROOT}/scripts/readiness-probe.sh" --mode docker-net \
+        --expected-cluster-id "wrong-cluster-id-${TEST_RUN_ID}" \
+        --json 2>/dev/null)"; then
+        net04_bad_cid_rc=0
+    else
+        net04_bad_cid_rc=$?
+    fi
 
-if net04_err="$(python3 -c '
-import json, sys
+    if net04_err="$(python3 -c '
+import json, re, sys
 ep_rc, ep_raw, cid_rc, cid_raw = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]
 if ep_rc != 1:
     print(f"unreachable endpoint expected rc=1, got {ep_rc}")
@@ -697,6 +725,24 @@ except Exception as exc:
 if ep_obj.get("failed_stage") not in ("connect", "advertised_endpoint"):
     stage = ep_obj.get("failed_stage")
     print(f"unreachable endpoint wrong failed_stage={stage}")
+    sys.exit(1)
+ep_reason = ep_obj.get("failure_reason") or ""
+# Reject Docker/tool/image prerequisite failures disguised as connectivity errors (F03)
+prereq_err_re = re.compile(
+    r"(Unable to find image|No such image|pull access denied|Cannot connect to the Docker daemon|"
+    r"executable file not found|command not found|OCI runtime|permission denied|not found in PATH)",
+    re.IGNORECASE,
+)
+if prereq_err_re.search(ep_reason):
+    print(f"unreachable endpoint failed due to client/Docker prerequisite error, not Kafka connectivity: {ep_reason}")
+    sys.exit(1)
+kafka_conn_re = re.compile(
+    r"(Connection|not reachable|Timed out|timed out|disconnected|could not be established|"
+    r"refused|NoRouteToHost|UnknownHost|Broker may not be available|Bootstrap broker)",
+    re.IGNORECASE,
+)
+if not kafka_conn_re.search(ep_reason):
+    print(f"unreachable endpoint failure_reason lacks Kafka connectivity rejection evidence: {ep_reason}")
     sys.exit(1)
 
 if cid_rc != 1:
@@ -716,9 +762,10 @@ if "Cluster ID mismatch" not in reason:
     print(f"wrong cluster ID missing mismatch reason: {reason}")
     sys.exit(1)
 ' "$net04_bad_ep_rc" "$net04_bad_ep_json" "$net04_bad_cid_rc" "$net04_bad_cid_json" 2>&1)"; then
-    set_test_status "NET04" "PASS" "Structured JSON verified: unreachable endpoint rejected (connect/advertised_endpoint) and wrong cluster ID rejected (cluster_id)"
-else
-    set_test_status "NET04" "FAIL" "Structured NET04 assertion failed: ${net04_err}"
+        set_test_status "NET04" "PASS" "Client context pre-verified; structured JSON verified Kafka connectivity rejection (connect/advertised_endpoint) and wrong cluster ID rejection (cluster_id)"
+    else
+        set_test_status "NET04" "FAIL" "Structured NET04 assertion failed: ${net04_err}"
+    fi
 fi
 
 # IT17: Guarded purge bound to current-run ownership manifest removes ONLY disposable test-owned volumes (R10, R12)
