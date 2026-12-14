@@ -296,10 +296,27 @@ fi
 if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     info_print "\n${KIQ_YELLOW}B. KRaft Controller Metadata Quorum${KIQ_NC}"
 
+    # Monotonic substatus promotion (R04): healthy < degraded < unhealthy < unknown
+    # Once confirmed unhealthy or unknown, later checks never overwrite it to a healthier state.
+    QUORUM_STATUS="healthy"
+    set_quorum_status() {
+        local target="$1"
+        case "$QUORUM_STATUS:$target" in
+            healthy:degraded|healthy:unhealthy|healthy:unknown)
+                QUORUM_STATUS="$target"
+                ;;
+            degraded:unhealthy|degraded:unknown)
+                QUORUM_STATUS="$target"
+                ;;
+            unhealthy:unknown)
+                # Keep confirmed unhealthy when a core quorum failure is already proven
+                ;;
+        esac
+    }
+
     CTRL_REACHABLE=0
     CTRL_DIAG_ERRORS=0
     ACTIVE_CTRL=""
-    QUORUM_STATUS="unhealthy"
 
     for i in 1 2 3; do
         svc="kafka-controller-${i}"
@@ -320,6 +337,7 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
             CTRL_DIAG_ERRORS=$((CTRL_DIAG_ERRORS + 1))
             CTRL_ROWS="${CTRL_ROWS}${svc}"$'\t'"${nid}"$'\t'"false"$'\t'""$'\t'""$'\t'""$'\t'"quorum status query failed"$'\n'
             info_print "  ${KIQ_RED}✗ ${svc} (id=${nid}): kafka-metadata-quorum describe --status failed${KIQ_NC}"
+            set_quorum_status "unknown"
             set_severity "UNKNOWN" "${svc} failed kafka-metadata-quorum describe --status"
             continue
         fi
@@ -372,6 +390,7 @@ print("|".join([cid, str(leader), epoch_s, hwm_s, lag_s, lag_ms_s, " ".join(str(
             CTRL_DIAG_ERRORS=$((CTRL_DIAG_ERRORS + 1))
             CTRL_ROWS="${CTRL_ROWS}${svc}"$'\t'"${nid}"$'\t'"false"$'\t'""$'\t'""$'\t'""$'\t'"malformed quorum output: ${q_parsed}"$'\n'
             info_print "  ${KIQ_RED}✗ ${svc} (id=${nid}): malformed quorum output (${q_parsed})${KIQ_NC}"
+            set_quorum_status "unknown"
             set_severity "UNKNOWN" "${svc} returned malformed/error quorum status: ${q_parsed}"
             continue
         fi
@@ -382,6 +401,7 @@ print("|".join([cid, str(leader), epoch_s, hwm_s, lag_s, lag_ms_s, " ".join(str(
         if [ -z "$QUORUM_CLUSTER_ID" ]; then
             QUORUM_CLUSTER_ID="$c_cid"
         elif [ "$QUORUM_CLUSTER_ID" != "$c_cid" ]; then
+            set_quorum_status "unhealthy"
             set_severity "UNHEALTHY" "Controller quorum Cluster ID split: ${svc} reported '${c_cid}' vs '${QUORUM_CLUSTER_ID}'"
         fi
 
@@ -394,9 +414,11 @@ print("|".join([cid, str(leader), epoch_s, hwm_s, lag_s, lag_ms_s, " ".join(str(
             QUORUM_CURRENT_VOTERS="$c_voters"
         else
             if [ "$QUORUM_LEADER_ID" != "$c_leader" ]; then
+                set_quorum_status "degraded"
                 set_severity "DEGRADED" "Controller quorum leader view inconsistent: ${svc} sees leader=${c_leader} vs ${QUORUM_LEADER_ID}"
             fi
             if [ "$QUORUM_CURRENT_VOTERS" != "$c_voters" ]; then
+                set_quorum_status "degraded"
                 set_severity "DEGRADED" "Controller quorum voter view inconsistent: ${svc} sees [${c_voters}] vs [${QUORUM_CURRENT_VOTERS}]"
             fi
         fi
@@ -409,7 +431,9 @@ print("|".join([cid, str(leader), epoch_s, hwm_s, lag_s, lag_ms_s, " ".join(str(
         info_print "  ${KIQ_GREEN}✓ ${svc} (id=${nid}): reachable (leader=${c_leader}, epoch=${c_epoch}, hwm=${c_hwm}, voters=[${c_voters}])${KIQ_NC}"
     done
 
-    # Query replication table from active controller for per-voter lag evidence
+    # Strict replication table verification (R04):
+    # Requires exact expected controller voters {101, 102, 103}, 1 matching Leader row,
+    # 2 Follower rows, no duplicates, no unexpected voter IDs, and strict numeric Lag/LogEndOffset.
     if [ -n "$ACTIVE_CTRL" ]; then
         repl_out=""
         if repl_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_CTRL" \
@@ -417,8 +441,8 @@ print("|".join([cid, str(leader), epoch_s, hwm_s, lag_s, lag_ms_s, " ".join(str(
             repl_parsed=""
             if repl_parsed="$(python3 -c '
 import re, sys
-raw, max_lag = sys.argv[1], int(sys.argv[2])
-err_re = re.compile(r"\b(ERROR|Exception|Timed out|Disconnect|Error while executing)\b")
+raw, max_lag, exp_leader_s = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+err_re = re.compile(r"\b(ERROR|Exception|Timed out|Disconnect|Error while executing|Broker may not be available)\b")
 lines = [l.strip() for l in raw.splitlines() if l.strip()]
 for l in lines:
     if err_re.search(l):
@@ -428,87 +452,168 @@ header_idx = -1
 cols = []
 for idx, l in enumerate(lines):
     toks = l.split()
-    if "NodeId" in toks and "Status" in toks:
+    if "NodeId" in toks and "Status" in toks and "Lag" in toks and "LogEndOffset" in toks:
         header_idx = idx
         cols = toks
         break
 if header_idx < 0:
-    print("missing NodeId/Status header in quorum replication output", file=sys.stderr)
+    print("missing required NodeId/LogEndOffset/Lag/Status header in quorum replication output", file=sys.stderr)
     sys.exit(1)
 idx_map = {name: i for i, name in enumerate(cols)}
+
+expected_voters = {101, 102, 103}
+seen_nodes = set()
+voter_leaders = []
+voter_followers = []
+unexpected_voters = []
 rows = []
 excessive = []
+
 for l in lines[header_idx + 1:]:
     toks = l.split()
-    if len(toks) < len(cols):
-        continue
-    nid = toks[idx_map["NodeId"]]
-    leo = toks[idx_map["LogEndOffset"]] if "LogEndOffset" in idx_map else ""
-    lag = toks[idx_map["Lag"]] if "Lag" in idx_map else ""
-    lf = toks[idx_map["LastFetchTimestamp"]] if "LastFetchTimestamp" in idx_map else ""
-    lc = toks[idx_map["LastCaughtUpTimestamp"]] if "LastCaughtUpTimestamp" in idx_map else ""
+    if len(toks) != len(cols):
+        print(f"malformed replication row column count ({len(toks)} != {len(cols)}): {l}", file=sys.stderr)
+        sys.exit(1)
+    nid_s = toks[idx_map["NodeId"]]
+    leo_s = toks[idx_map["LogEndOffset"]]
+    lag_s = toks[idx_map["Lag"]]
+    lf_s = toks[idx_map["LastFetchTimestamp"]] if "LastFetchTimestamp" in idx_map else "-1"
+    lc_s = toks[idx_map["LastCaughtUpTimestamp"]] if "LastCaughtUpTimestamp" in idx_map else "-1"
     st = toks[idx_map["Status"]]
-    rows.append("\t".join([nid, leo, lag, lf, lc, st]))
-    if st == "Follower":
+
+    try:
+        nid = int(nid_s)
+    except ValueError:
+        print(f"non-numeric NodeId={nid_s!r} in replication row: {l}", file=sys.stderr)
+        sys.exit(1)
+    if nid in seen_nodes:
+        print(f"duplicate NodeId={nid} in quorum replication output", file=sys.stderr)
+        sys.exit(1)
+    seen_nodes.add(nid)
+
+    try:
+        leo = int(leo_s)
+        lag = int(lag_s)
+    except ValueError:
+        print(f"non-numeric LogEndOffset={leo_s!r} or Lag={lag_s!r} for NodeId={nid}", file=sys.stderr)
+        sys.exit(1)
+    if lag < 0:
+        print(f"negative Lag={lag} for NodeId={nid}", file=sys.stderr)
+        sys.exit(1)
+
+    for ts_name, ts_val in (("LastFetchTimestamp", lf_s), ("LastCaughtUpTimestamp", lc_s)):
         try:
-            if int(lag) > max_lag:
-                excessive.append(f"node {nid} lag={lag}>{max_lag}")
+            int(ts_val)
         except ValueError:
-            pass
+            print(f"non-numeric {ts_name}={ts_val!r} for NodeId={nid}", file=sys.stderr)
+            sys.exit(1)
+
+    if st not in ("Leader", "Follower", "Observer"):
+        print(f"unexpected replication Status={st!r} for NodeId={nid}", file=sys.stderr)
+        sys.exit(1)
+
+    rows.append("\t".join([str(nid), str(leo), str(lag), lf_s, lc_s, st]))
+
+    if st in ("Leader", "Follower"):
+        if nid not in expected_voters:
+            unexpected_voters.append(nid)
+        elif st == "Leader":
+            voter_leaders.append(nid)
+        else:
+            voter_followers.append(nid)
+            if lag > max_lag:
+                excessive.append(f"node {nid} lag={lag}>{max_lag}")
+
 if not rows:
-    print("no voter rows parsed in quorum replication output", file=sys.stderr)
+    print("no rows parsed in quorum replication output", file=sys.stderr)
     sys.exit(1)
+
 for r in rows:
     print("ROW\t" + r)
+
+if unexpected_voters:
+    print("UNEXPECTED_VOTERS\t" + ",".join(str(x) for x in sorted(unexpected_voters)))
+if len(voter_leaders) != 1:
+    print(f"BAD_LEADER_COUNT\texpected 1 Leader row among voters, found {len(voter_leaders)} ({voter_leaders})")
+elif exp_leader_s.isdigit() and voter_leaders[0] != int(exp_leader_s):
+    print(f"LEADER_MISMATCH\treplication Leader={voter_leaders[0]} contradicts status LeaderId={exp_leader_s}")
+observed_voters = set(voter_leaders) | set(voter_followers)
+missing_voters = sorted(expected_voters - observed_voters)
+if missing_voters:
+    print("MISSING_VOTERS\t" + ",".join(str(x) for x in missing_voters))
 if excessive:
     print("LAG_WARN\t" + "; ".join(excessive))
-' "$repl_out" "$KRAFT_QUORUM_MAX_LAG" 2>&1)"; then
+' "$repl_out" "$KRAFT_QUORUM_MAX_LAG" "$QUORUM_LEADER_ID" 2>&1)"; then
                 while IFS= read -r rline; do
                     case "$rline" in
                         ROW$'\t'*)
                             CTRL_REPL_ROWS="${CTRL_REPL_ROWS}${rline#ROW$'\t'}"$'\n'
                             ;;
+                        UNEXPECTED_VOTERS$'\t'*)
+                            set_quorum_status "unhealthy"
+                            set_severity "UNHEALTHY" "Unexpected KRaft voter ID(s) in replication table: ${rline#UNEXPECTED_VOTERS$'\t'}"
+                            ;;
+                        BAD_LEADER_COUNT$'\t'*)
+                            set_quorum_status "unhealthy"
+                            set_severity "UNHEALTHY" "Invalid KRaft leader status in replication table: ${rline#BAD_LEADER_COUNT$'\t'}"
+                            ;;
+                        LEADER_MISMATCH$'\t'*)
+                            set_quorum_status "unhealthy"
+                            set_severity "UNHEALTHY" "KRaft leader contradiction: ${rline#LEADER_MISMATCH$'\t'}"
+                            ;;
+                        MISSING_VOTERS$'\t'*)
+                            set_quorum_status "degraded"
+                            set_severity "DEGRADED" "Missing expected KRaft controller row(s) in replication table: ${rline#MISSING_VOTERS$'\t'}"
+                            ;;
                         LAG_WARN$'\t'*)
+                            set_quorum_status "degraded"
                             set_severity "DEGRADED" "KRaft metadata follower lag exceeded threshold (${rline#LAG_WARN$'\t'})"
                             ;;
                     esac
                 done <<< "$repl_parsed"
             else
+                set_quorum_status "unknown"
                 set_severity "UNKNOWN" "Malformed kafka-metadata-quorum describe --replication output: ${repl_parsed}"
             fi
         else
+            set_quorum_status "unknown"
             set_severity "UNKNOWN" "Failed to query kafka-metadata-quorum describe --replication via ${ACTIVE_CTRL}"
         fi
+    else
+        set_quorum_status "unhealthy"
     fi
 
-    # Evaluate quorum baseline
+    # Evaluate quorum baseline strictly (monotonic; never downgrades confirmed unhealthy/unknown)
     if [ "$CTRL_REACHABLE" -lt 2 ] || [ "$QUORUM_LEADER_ID" = "null" ] || [ "$QUORUM_LEADER_ID" = "-1" ]; then
-        QUORUM_STATUS="unhealthy"
-        set_severity "UNHEALTHY" "KRaft metadata quorum has no active majority/leader (reachable=${CTRL_REACHABLE}/3, leader=${QUORUM_LEADER_ID})"
+        if [ "$CTRL_DIAG_ERRORS" -gt 0 ] && [ "$CTRL_REACHABLE" -eq 0 ] && [ "$QUORUM_STATUS" = "unknown" ]; then
+            # Preserve UNKNOWN when all running controllers failed diagnostics (never mask diagnostic error)
+            :
+        else
+            set_quorum_status "unhealthy"
+            set_severity "UNHEALTHY" "KRaft metadata quorum has no active majority/leader (reachable=${CTRL_REACHABLE}/3, leader=${QUORUM_LEADER_ID})"
+        fi
     else
         case "$QUORUM_LEADER_ID" in
             101|102|103) ;;
             *)
-                QUORUM_STATUS="unhealthy"
+                set_quorum_status "unhealthy"
                 set_severity "UNHEALTHY" "KRaft quorum elected unexpected leader ID '${QUORUM_LEADER_ID}' (expected one of 101, 102, 103)"
                 ;;
         esac
         if [ "$QUORUM_CURRENT_VOTERS" != "101 102 103" ]; then
-            QUORUM_STATUS="degraded"
+            set_quorum_status "degraded"
             set_severity "DEGRADED" "KRaft quorum voter mismatch: expected [101 102 103], observed [${QUORUM_CURRENT_VOTERS}]"
         elif [ "$CTRL_REACHABLE" -lt 3 ]; then
-            QUORUM_STATUS="degraded"
+            set_quorum_status "degraded"
             set_severity "DEGRADED" "KRaft controller ensemble degraded (${CTRL_REACHABLE}/3 controllers reachable; quorum majority active but strict baseline requires 3/3)"
-        else
-            QUORUM_STATUS="healthy"
         fi
         # Check MaxFollowerLag / MaxFollowerLagTimeMs bounded thresholds when numeric
         if [[ "$QUORUM_MAX_FOLLOWER_LAG" =~ ^[0-9]+$ ]] && [ "$QUORUM_MAX_FOLLOWER_LAG" -gt "$KRAFT_QUORUM_MAX_LAG" ]; then
-            QUORUM_STATUS="degraded"
+            set_quorum_status "degraded"
             set_severity "DEGRADED" "KRaft MaxFollowerLag=${QUORUM_MAX_FOLLOWER_LAG} exceeds threshold ${KRAFT_QUORUM_MAX_LAG}"
         fi
         if [[ "$QUORUM_MAX_FOLLOWER_LAG_TIME_MS" =~ ^[0-9]+$ ]] && [ "$QUORUM_MAX_FOLLOWER_LAG_TIME_MS" -gt "$KRAFT_QUORUM_MAX_LAG_TIME_MS" ]; then
-            QUORUM_STATUS="degraded"
+            set_quorum_status "degraded"
             set_severity "DEGRADED" "KRaft MaxFollowerLagTimeMs=${QUORUM_MAX_FOLLOWER_LAG_TIME_MS} exceeds threshold ${KRAFT_QUORUM_MAX_LAG_TIME_MS}ms"
         fi
     fi

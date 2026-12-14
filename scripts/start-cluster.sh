@@ -331,10 +331,14 @@ kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --quiet || fail_stage "$CU
 kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project or cross-mode ownership verification failed"
 kiq_log_ok "Compose configuration and project ownership verified"
 
-# Stage 4: Execute resource and storage preflight
+# Stage 4: Execute resource and storage preflight (propagate --core-only consistently, R05)
 CURRENT_STAGE="4.preflight"
 kiq_log_info "[Stage 4] Executing resource and storage preflight..."
-"${SCRIPT_DIR}/preflight.sh" || fail_stage "$CURRENT_STAGE" "Preflight checks reported FATAL/BLOCKED condition(s)"
+if [ "$CORE_ONLY" = "true" ]; then
+    "${SCRIPT_DIR}/preflight.sh" --core-only || fail_stage "$CURRENT_STAGE" "Preflight checks (--core-only) reported FATAL/BLOCKED condition(s)"
+else
+    "${SCRIPT_DIR}/preflight.sh" || fail_stage "$CURRENT_STAGE" "Preflight checks reported FATAL/BLOCKED condition(s)"
+fi
 kiq_log_ok "Preflight checks passed"
 
 if [ "$KAFKA_RUNTIME" = "kraft" ]; then
