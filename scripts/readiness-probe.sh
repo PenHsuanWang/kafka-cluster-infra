@@ -201,12 +201,12 @@ run_kafka_tool() {
             net_name="$(kiq_project_network_name)"
             kiq_docker_timeout "$step_timeout" run --rm -i \
                 --network "$net_name" \
-                "confluentinc/cp-kafka:${KAFKA_VERSION}" \
+                "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
                 "$tool" "$@"
             ;;
         external)
             kiq_docker_timeout "$step_timeout" run --rm -i \
-                "confluentinc/cp-kafka:${KAFKA_VERSION}" \
+                "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
                 "$tool" "$@"
             ;;
         host)
@@ -217,7 +217,7 @@ run_kafka_tool() {
             elif [ "$(uname -s)" = "Linux" ]; then
                 kiq_docker_timeout "$step_timeout" run --rm -i \
                     --network host \
-                    "confluentinc/cp-kafka:${KAFKA_VERSION}" \
+                    "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
                     "$tool" "$@"
             else
                 kiq_log_err "Host mode on $(uname -s) requires native Kafka CLI tools or a Linux Docker host for --network host"

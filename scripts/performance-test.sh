@@ -146,34 +146,57 @@ if [ "$act_min_isr" != "2" ] || [ "$act_comp" != "lz4" ]; then
 fi
 kiq_log_ok "Test topic '${TEST_TOPIC}' verified (partitions=12, rf=3, min.insync.replicas=2, compression.type=lz4)"
 
-# 3. Producer Performance Test (bounded)
+# 3. Producer Performance Test (bounded; Kafka 4.x uses --command-property per KIP-1147)
 PERF_STEP_TIMEOUT="${PERF_STEP_TIMEOUT_SECONDS:-300}"
 printf "\n%b=== Producer Performance Test ===%b\n" "$KIQ_YELLOW" "$KIQ_NC"
-printf "Target: %s msgs/sec @ %s bytes\n\n" "$THROUGHPUT" "$RECORD_SIZE"
+printf "Target: %s msgs/sec @ %s bytes (runtime=%s)\n\n" "$THROUGHPUT" "$RECORD_SIZE" "$KAFKA_RUNTIME"
 
-run_kafka_tool "$PERF_STEP_TIMEOUT" kafka-producer-perf-test \
-    --topic "$TEST_TOPIC" \
-    --num-records "$NUM_RECORDS" \
-    --record-size "$RECORD_SIZE" \
-    --throughput "$THROUGHPUT" \
-    --producer-props \
-        "bootstrap.servers=${BOOTSTRAP_SERVERS}" \
-        acks=all \
-        compression.type=lz4 \
-        linger.ms=100 \
-        batch.size=1048576 \
-        buffer.memory=67108864
+if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+    run_kafka_tool "$PERF_STEP_TIMEOUT" kafka-producer-perf-test \
+        --topic "$TEST_TOPIC" \
+        --num-records "$NUM_RECORDS" \
+        --record-size "$RECORD_SIZE" \
+        --throughput "$THROUGHPUT" \
+        --command-property "bootstrap.servers=${BOOTSTRAP_SERVERS}" \
+        --command-property acks=all \
+        --command-property compression.type=lz4 \
+        --command-property linger.ms=100 \
+        --command-property batch.size=1048576 \
+        --command-property buffer.memory=67108864
+else
+    run_kafka_tool "$PERF_STEP_TIMEOUT" kafka-producer-perf-test \
+        --topic "$TEST_TOPIC" \
+        --num-records "$NUM_RECORDS" \
+        --record-size "$RECORD_SIZE" \
+        --throughput "$THROUGHPUT" \
+        --producer-props \
+            "bootstrap.servers=${BOOTSTRAP_SERVERS}" \
+            acks=all \
+            compression.type=lz4 \
+            linger.ms=100 \
+            batch.size=1048576 \
+            buffer.memory=67108864
+fi
 
-# 4. Consumer Performance Test (bounded)
+# 4. Consumer Performance Test (bounded; --threads removed in Kafka 4.x)
 printf "\n%b=== Consumer Performance Test ===%b\n\n" "$KIQ_YELLOW" "$KIQ_NC"
 
-run_kafka_tool "$PERF_STEP_TIMEOUT" kafka-consumer-perf-test \
-    --topic "$TEST_TOPIC" \
-    --bootstrap-server "$BOOTSTRAP_SERVERS" \
-    --messages "$NUM_RECORDS" \
-    --threads 12 \
-    --group "perf-test-consumer-group-$$" \
-    --show-detailed-stats
+if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+    run_kafka_tool "$PERF_STEP_TIMEOUT" kafka-consumer-perf-test \
+        --topic "$TEST_TOPIC" \
+        --bootstrap-server "$BOOTSTRAP_SERVERS" \
+        --messages "$NUM_RECORDS" \
+        --group "perf-test-consumer-group-$$" \
+        --show-detailed-stats
+else
+    run_kafka_tool "$PERF_STEP_TIMEOUT" kafka-consumer-perf-test \
+        --topic "$TEST_TOPIC" \
+        --bootstrap-server "$BOOTSTRAP_SERVERS" \
+        --messages "$NUM_RECORDS" \
+        --threads 12 \
+        --group "perf-test-consumer-group-$$" \
+        --show-detailed-stats
+fi
 
 printf "\n%b=== Performance Test Complete ===%b\n" "$KIQ_GREEN" "$KIQ_NC"
 printf "Note: Results depend on allocated profile/hardware and are not standalone PR01 qualification evidence.\n"
