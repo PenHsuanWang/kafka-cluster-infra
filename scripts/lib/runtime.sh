@@ -1213,7 +1213,7 @@ kiq_verify_project_identity() {
         if cur_did="$(kiq_get_docker_daemon_id 2>/dev/null)"; then
             local kraft_id_file
             kraft_id_file="$(kiq_kraft_identity_file "$cur_did" "$COMPOSE_PROJECT_NAME")"
-            if [ -f "$kraft_id_file" ]; then
+            if [ -e "$kraft_id_file" ] || [ -L "$kraft_id_file" ]; then
                 kiq_log_err "Cross-mode identity conflict: project '${COMPOSE_PROJECT_NAME}' on daemon '${cur_did}' has a persisted KRaft cluster identity (${kraft_id_file}); refusing ZooKeeper operation"
                 return 1
             fi

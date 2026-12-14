@@ -337,12 +337,20 @@ kiq_detect_compose_cmd || fail_stage "$CURRENT_STAGE" "Docker Compose v2+ is not
 kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" info >/dev/null 2>&1 || fail_stage "$CURRENT_STAGE" "Docker daemon is not reachable"
 kiq_log_ok "Docker daemon reachable; Compose CLI=${KIQ_COMPOSE_MODE} (${KIQ_COMPOSE_VERSION})"
 
-# Stage 3: Validate effective Compose configuration and project/mode ownership
+# Stage 3: Acquire shared daemon+project-scoped lifecycle lock BEFORE ownership checks
+# and runtime mutation so concurrent ZooKeeper and KRaft operations against the same
+# Compose project cannot race (R10, F01).
+CURRENT_STAGE="3.lifecycle_lock"
+kiq_log_info "[Stage 3] Acquiring project lifecycle lock and validating Compose & cross-mode ownership..."
+lifecycle_daemon_id=""
+lifecycle_daemon_id="$(kiq_get_docker_daemon_id)" || fail_stage "$CURRENT_STAGE" "Cannot acquire project lifecycle lock: Docker daemon identity unavailable"
+_KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT="true"
+kiq_kraft_acquire_lifecycle_lock "$lifecycle_daemon_id" "$COMPOSE_PROJECT_NAME" "start" || fail_stage "$CURRENT_STAGE" "Failed to acquire project lifecycle lock (concurrent operation or stale lock)"
+
 CURRENT_STAGE="3.compose_validation"
-kiq_log_info "[Stage 3] Validating effective Compose configuration and project/mode ownership..."
 kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --quiet || fail_stage "$CURRENT_STAGE" "Effective Compose configuration is invalid"
 kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project or cross-mode ownership verification failed"
-kiq_log_ok "Compose configuration and project ownership verified"
+kiq_log_ok "Lifecycle lock acquired; Compose configuration and cross-mode project ownership verified"
 
 # Stage 4: Execute resource and storage preflight (propagate --core-only consistently, R05)
 CURRENT_STAGE="4.preflight"
@@ -356,16 +364,11 @@ kiq_log_ok "Preflight checks passed"
 
 if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     # --------------------------------------------------------------------------
-    # Modern Dedicated KRaft Startup Sequence (WP02.5 + R10 shared lifecycle lock)
+    # Modern Dedicated KRaft Startup Sequence (WP02.5 + R10/F01 shared lock)
     # --------------------------------------------------------------------------
-    CURRENT_STAGE="5.kraft_lifecycle_lock"
-    kiq_log_info "[Stage 5] Acquiring KRaft project lifecycle lock and verifying storage identity..."
-    kraft_daemon_id=""
-    kraft_daemon_id="$(kiq_get_docker_daemon_id)" || fail_stage "$CURRENT_STAGE" "Cannot acquire KRaft lifecycle lock: Docker daemon identity unavailable"
-    _KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT="true"
-    kiq_kraft_acquire_lifecycle_lock "$kraft_daemon_id" "$COMPOSE_PROJECT_NAME" "start" || fail_stage "$CURRENT_STAGE" "Failed to acquire KRaft lifecycle lock (concurrent operation or stale lock)"
-
     CURRENT_STAGE="5.kraft_identity_storage"
+    kiq_log_info "[Stage 5] Verifying/initializing persistent KRaft Cluster ID and storage under lifecycle lock..."
+    kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Cross-mode project ownership revalidation failed under lock"
     kiq_kraft_prepare_identity_and_storage || fail_stage "$CURRENT_STAGE" "KRaft persistent identity or storage safety verification failed"
     kiq_log_ok "KRaft Cluster ID verified (cluster_id=${KRAFT_CLUSTER_ID}, first_init=${KIQ_KRAFT_FIRST_INIT})"
 
@@ -481,8 +484,9 @@ fi
 # ------------------------------------------------------------------------------
 # Legacy ZooKeeper Startup Sequence (KIQ-PR01 preserved)
 # ------------------------------------------------------------------------------
-# Stage 5: Start required ZooKeeper services (idempotent & bounded; no forced pull or recreate)
+# Stage 5: Revalidate cross-mode ownership under lock & start required ZooKeeper services (idempotent & bounded; F01)
 CURRENT_STAGE="5.start_zookeeper"
+kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Cross-mode project ownership revalidation failed under lock"
 kiq_log_info "[Stage 5/11] Starting ZooKeeper ensemble (zookeeper-1..3, timeout=${COMPOSE_UP_TIMEOUT_SECONDS}s)..."
 up_rc=0
 kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d zookeeper-1 zookeeper-2 zookeeper-3 || up_rc=$?

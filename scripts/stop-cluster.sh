@@ -121,20 +121,18 @@ kiq_load_runtime_config
 kiq_validate_config
 kiq_detect_compose_cmd
 
-# Acquire shared daemon+project-scoped exclusive lifecycle lock for KRaft mutations (R10)
-acquire_kraft_lock_if_needed() {
+# Acquire shared daemon+project-scoped exclusive lifecycle lock BEFORE mandatory
+# ownership checks and runtime mutation for BOTH zookeeper and kraft modes (R10, F01).
+acquire_lifecycle_lock() {
     local op="$1"
-    if [ "${KAFKA_RUNTIME:-zookeeper}" != "kraft" ]; then
-        return 0
-    fi
     local daemon_id=""
     if ! daemon_id="$(kiq_get_docker_daemon_id)"; then
-        kiq_log_err "KRaft '${op}' aborted (fail-closed): cannot query Docker daemon identity to acquire lifecycle lock"
+        kiq_log_err "Lifecycle '${op}' (${KAFKA_RUNTIME}) aborted (fail-closed): cannot query Docker daemon identity to acquire lifecycle lock"
         return 1
     fi
     _KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT="true"
     if ! kiq_kraft_acquire_lifecycle_lock "$daemon_id" "$COMPOSE_PROJECT_NAME" "$op"; then
-        kiq_log_err "KRaft '${op}' aborted (fail-closed): unable to acquire lifecycle lock for project '${COMPOSE_PROJECT_NAME}'"
+        kiq_log_err "Lifecycle '${op}' (${KAFKA_RUNTIME}) aborted (fail-closed): unable to acquire lifecycle lock for project '${COMPOSE_PROJECT_NAME}'"
         return 1
     fi
     return 0
@@ -235,8 +233,8 @@ kiq_stop_kraft_ordered() {
 
 case "$ACTION" in
     stop)
+        acquire_lifecycle_lock "stop" || exit 1
         kiq_verify_project_identity standard
-        acquire_kraft_lock_if_needed "stop" || exit 1
         kiq_log_info "=== Stopping Kafka Cluster (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}) ==="
         if ! running_ids="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps \
             --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
@@ -261,9 +259,9 @@ case "$ACTION" in
         ;;
 
     restart)
+        acquire_lifecycle_lock "restart" || exit 1
         kiq_verify_project_identity standard
-        acquire_kraft_lock_if_needed "restart" || exit 1
-        kiq_log_info "=== Safe Restart (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}) ==="
+        kiq_log_info "=== Safe Restart (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}, core_only: ${RESTART_CORE_ONLY}) ==="
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
             # Full 6-volume identity & metadata audit BEFORE mutating any container (R01, R10)
             if ! kiq_kraft_prepare_identity_and_storage --require-initialized; then
@@ -277,21 +275,27 @@ case "$ACTION" in
                 kiq_log_err "KRaft restart aborted (fail-closed): ordered shutdown failed (exit=${stop_rc}); start-cluster.sh not invoked"
                 exit "$stop_rc"
             fi
-            # Nested start-cluster.sh re-enters the parent's verified lifecycle lock (R10)
+            # Nested start-cluster.sh re-enters the parent's verified lifecycle lock (R10, F01)
             if [ "$RESTART_CORE_ONLY" = "true" ]; then
                 KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false "${SCRIPT_DIR}/start-cluster.sh" --core-only
             else
                 KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false "${SCRIPT_DIR}/start-cluster.sh"
             fi
         else
-            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" restart
-            kiq_log_ok "Restart complete for project '${COMPOSE_PROJECT_NAME}' (data volumes preserved)"
+            if [ "$RESTART_CORE_ONLY" = "true" ]; then
+                # Restart ONLY required ZooKeeper + Kafka broker services; never require/start aux (F02)
+                # shellcheck disable=SC2086
+                kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" restart $KIQ_REQUIRED_SERVICES
+            else
+                kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" restart
+            fi
+            kiq_log_ok "Restart complete for project '${COMPOSE_PROJECT_NAME}' (core_only=${RESTART_CORE_ONLY}, data volumes preserved)"
         fi
         ;;
 
     down)
+        acquire_lifecycle_lock "down" || exit 1
         kiq_verify_project_identity standard
-        acquire_kraft_lock_if_needed "down" || exit 1
         kiq_log_info "=== Removing Containers & Network (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}, volumes PRESERVED) ==="
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
             stop_rc=0
@@ -319,8 +323,8 @@ case "$ACTION" in
             exit 1
         fi
 
-        # 0. Acquire shared daemon+project exclusive lifecycle lock BEFORE any inspection/mutation (R10)
-        acquire_kraft_lock_if_needed "purge" || exit 1
+        # 0. Acquire shared daemon+project exclusive lifecycle lock BEFORE ownership checks & mutation (R10, F01)
+        acquire_lifecycle_lock "purge" || exit 1
 
         # 1. Strict project identity verification (disallows ALLOW_CROSS_DIR_PROJECT bypass,
         # rejects missing working_dir container labels, and distinguishes absent network from failed inspect)
@@ -447,7 +451,11 @@ for name, spec in vols.items():
             exit 1
         fi
 
-        # 5b. Revalidate persisted identity & run manifest ownership right before volume deletion (R10)
+        # 5b. Revalidate cross-mode ownership, persisted identity, & run manifest right before volume deletion (R10, F01)
+        if ! kiq_verify_project_identity strict; then
+            kiq_log_err "Purge aborted before volume deletion (fail-closed): cross-mode project ownership revalidation failed"
+            exit 1
+        fi
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
             if ! kiq_kraft_verify_identity_record_ownership; then
                 kiq_log_err "Purge aborted before volume deletion (fail-closed): persisted KRaft identity ownership revalidation failed"

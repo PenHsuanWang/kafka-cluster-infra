@@ -96,7 +96,7 @@ if d.get("docker_daemon_id") != exp_daemon or d.get("project") != exp_proj:
     local new_token=""
     if ! new_token="$(python3 -c '
 import json, os, secrets, sys, time
-lock_path, proj, pid_str, daemon_id, op = sys.argv[1:6]
+lock_path, proj, pid_str, daemon_id, op, rt_mode = sys.argv[1:7]
 token = f"{pid_str}-{secrets.token_hex(12)}"
 try:
     fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -107,20 +107,21 @@ except FileExistsError:
             owner = f.read().strip()
     except Exception:
         pass
-    print(f"Concurrent KRaft lifecycle/initialization lock already held ({lock_path}: {owner})", file=sys.stderr)
+    print(f"Concurrent KRaft/ZooKeeper lifecycle/initialization lock already held ({lock_path}: {owner})", file=sys.stderr)
     print("Safe stale-lock recovery (NEVER delete a lock belonging to an active operation):", file=sys.stderr)
     print(f"  1. Verify no active start-cluster.sh/stop-cluster.sh process owns the PID recorded in {lock_path}.", file=sys.stderr)
     print(f"  2. Inspect persisted identity and volume meta.properties for project {proj!r}.", file=sys.stderr)
     print(f"  3. Only after confirming the prior operation terminated, remove the stale lock manually: rm {lock_path}", file=sys.stderr)
     sys.exit(1)
 except OSError as exc:
-    print(f"Failed to acquire KRaft lifecycle lock ({lock_path}): {exc}", file=sys.stderr)
+    print(f"Failed to acquire lifecycle lock ({lock_path}): {exc}", file=sys.stderr)
     sys.exit(1)
 try:
     with os.fdopen(fd, "w") as f:
         json.dump({
             "project": proj,
             "docker_daemon_id": daemon_id,
+            "runtime_mode": rt_mode,
             "operation": op,
             "pid": int(pid_str),
             "owner_token": token,
@@ -134,10 +135,10 @@ except OSError as exc:
         os.unlink(lock_path)
     except OSError:
         pass
-    print(f"Failed to write KRaft lifecycle lock metadata ({lock_path}): {exc}", file=sys.stderr)
+    print(f"Failed to write lifecycle lock metadata ({lock_path}): {exc}", file=sys.stderr)
     sys.exit(1)
 print(token)
-' "$lock_file" "$project" "$$" "$daemon_id" "$operation")"; then
+' "$lock_file" "$project" "$$" "$daemon_id" "$operation" "${KAFKA_RUNTIME:-zookeeper}")"; then
         return 1
     fi
 
