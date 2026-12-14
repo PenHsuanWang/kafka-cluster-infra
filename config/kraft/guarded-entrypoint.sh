@@ -87,9 +87,19 @@ if [ -e "$META_FILE" ]; then
         err "Stored node.id '${meta_nid}' in '${META_FILE}' does not match KAFKA_NODE_ID '${NODE_ID}'. Refusing startup."
         exit 1
     fi
-    # Ensure container-local marker exists so a later restart with wiped meta.properties refuses auto-format
+    # Persist container-local restart guard marker fail-closed (R11):
+    # Never ignore marker creation failures on an initialized node — otherwise a
+    # subsequent container restart with missing meta.properties could lose its
+    # automatic-restart protection and become eligible for formatting.
+    if [ -e "$MARKER_FILE" ] && [ ! -f "$MARKER_FILE" ]; then
+        err "Container-local restart guard marker '${MARKER_FILE}' is not a regular file (fail-closed)."
+        exit 1
+    fi
     if [ ! -f "$MARKER_FILE" ]; then
-        printf "cluster_id=%s\nnode_id=%s\n" "$CID" "$NODE_ID" > "$MARKER_FILE" 2>/dev/null || true
+        if ! printf "cluster_id=%s\nnode_id=%s\n" "$CID" "$NODE_ID" > "$MARKER_FILE" || [ ! -f "$MARKER_FILE" ]; then
+            err "Failed to persist container-local restart guard marker '${MARKER_FILE}' for initialized node (fail-closed)."
+            exit 1
+        fi
     fi
     exec "$@"
 fi
@@ -117,7 +127,11 @@ if [ "$ALLOW_INIT" != "true" ]; then
 fi
 
 # Authorized first-time initialization: record container-local once-marker before delegating to image entrypoint
-if ! printf "cluster_id=%s\nnode_id=%s\n" "$CID" "$NODE_ID" > "$MARKER_FILE"; then
+if [ -e "$MARKER_FILE" ] && [ ! -f "$MARKER_FILE" ]; then
+    err "Container-local initialization guard marker '${MARKER_FILE}' is not a regular file (fail-closed)."
+    exit 1
+fi
+if ! printf "cluster_id=%s\nnode_id=%s\n" "$CID" "$NODE_ID" > "$MARKER_FILE" || [ ! -f "$MARKER_FILE" ]; then
     err "Failed to write container-local initialization guard marker '${MARKER_FILE}' (fail-closed)."
     exit 1
 fi
