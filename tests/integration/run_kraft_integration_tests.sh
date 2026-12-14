@@ -96,6 +96,8 @@ ABORT_REASON=""
 ABORT_SIGNAL=""
 CURRENT_TEST_ID="init"
 CLUSTER_ID=""
+CUR_DAEMON_ID=""
+PRE_EXISTING_VOLS=""
 
 set_test_status() {
     local tid="$1"
@@ -128,8 +130,7 @@ mark_remaining_status() {
 
 # Verify project has zero pre-existing containers/volumes/networks and write atomic daemon+mode manifest
 verify_fresh_disposable_project() {
-    local cur_daemon_id=""
-    if ! cur_daemon_id="$(kiq_get_docker_daemon_id)"; then
+    if ! CUR_DAEMON_ID="$(kiq_get_docker_daemon_id)"; then
         kiq_log_err "Refusing KRaft integration run: unable to verify Docker daemon identity"
         return 2
     fi
@@ -152,6 +153,7 @@ verify_fresh_disposable_project() {
         kiq_log_err "Refusing to adopt pre-existing volumes for '${COMPOSE_PROJECT_NAME}'"
         return 2
     fi
+    PRE_EXISTING_VOLS="$existing_v"
 
     if ! existing_n="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network ls --format '{{.Name}}' 2>&1)"; then
         kiq_log_err "Failed to enumerate Docker networks"
@@ -181,7 +183,7 @@ with os.fdopen(fd, "w") as f:
         "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }, f, indent=2)
     f.write("\n")
-' "$MANIFEST_FILE" "$TEST_RUN_ID" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT" "$cur_daemon_id"; then
+' "$MANIFEST_FILE" "$TEST_RUN_ID" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT" "$CUR_DAEMON_ID"; then
         return 2
     fi
     MANIFEST_CREATED_BY_US=true
@@ -235,6 +237,9 @@ perform_owned_cleanup() {
 }
 
 finalize_run() {
+    if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then
+        return 0
+    fi
     local exit_hint="${1:-0}"
     if [ "$FINALIZED" = "true" ]; then
         return 0
@@ -299,6 +304,9 @@ finalize_run() {
 }
 
 on_err_trap() {
+    if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then
+        return 0
+    fi
     local rc="$1"
     local line="$2"
     if [ -z "$ABORT_REASON" ]; then
@@ -308,6 +316,9 @@ on_err_trap() {
 }
 
 on_sig_trap() {
+    if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then
+        return 0
+    fi
     local sig="$1"
     local code="$2"
     ABORT_SIGNAL="$sig"
@@ -342,10 +353,10 @@ if ! verify_fresh_disposable_project; then
     exit 2
 fi
 
-# Preflight Gate
-printf -- "--- Running KRaft Preflight Gate ---\n"
+# Preflight Gate (core-only matches start-cluster.sh --core-only below, R05)
+printf -- "--- Running KRaft Preflight Gate (--core-only) ---\n"
 PREFLIGHT_RC=0
-if "${REPO_ROOT}/scripts/preflight.sh"; then
+if "${REPO_ROOT}/scripts/preflight.sh" --core-only; then
     PREFLIGHT_RC=0
 else
     PREFLIGHT_RC=$?
@@ -436,7 +447,7 @@ else
 fi
 
 # ==============================================================================
-# KI07: Repeated Startup Preserves Identity & Existing Data
+# KI07: Repeated Startup Preserves Identity & Existing Data (R07)
 # ==============================================================================
 CURRENT_TEST_ID="KI07"
 PERSIST_TOPIC="kiq-kraft-persist-${TEST_RUN_ID}"
@@ -449,40 +460,59 @@ kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-topics --cr
 printf "%s\n" "$PERSIST_MSG" | kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 \
     kafka-console-producer --bootstrap-server kafka-1:19092 --topic "$PERSIST_TOPIC" \
     --producer-property acks=all >/dev/null
-# Commit consumer group offset before restarts (for KI10)
+# Commit consumer group offset before restarts and record exact numeric offset sum (R07 / KI10)
 kiq_compose_timeout 25 exec -T kafka-1 kafka-console-consumer \
     --bootstrap-server kafka-1:19092 --topic "$PERSIST_TOPIC" \
     --group "$PERSIST_GROUP" --from-beginning --max-messages 1 --timeout-ms 15000 >/dev/null 2>&1
 
+parse_group_committed_offset_sum() {
+    local desc="$1"
+    local topic="$2"
+    printf "%s\n" "$desc" | awk -v t="$topic" '
+        $2 == t && $4 ~ /^[0-9]+$/ { sum += $4; found = 1 }
+        END { if (found) print sum; else exit 1 }
+    '
+}
+
+cg_pre_desc="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-consumer-groups \
+    --bootstrap-server kafka-1:19092 --describe --group "$PERSIST_GROUP" 2>&1)"
+PRE_DOWN_OFFSET="$(parse_group_committed_offset_sum "$cg_pre_desc" "$PERSIST_TOPIC" 2>/dev/null || echo "")"
+
 if "${REPO_ROOT}/scripts/start-cluster.sh" --core-only; then
     cid_after="$("${REPO_ROOT}/scripts/health-check.sh" --json 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("cluster_id") or "")' 2>/dev/null || true)"
-    if [ "$cid_after" = "$CLUSTER_ID" ]; then
-        set_test_status "KI07" "PASS" "Repeated startup preserved exact Cluster ID (${CLUSTER_ID}) and existing data"
+    got_ki07=""
+    if got_ki07="$(kiq_compose_timeout 25 exec -T kafka-1 kafka-console-consumer \
+        --bootstrap-server kafka-1:19092 --topic "$PERSIST_TOPIC" \
+        --from-beginning --max-messages 1 --timeout-ms 15000 2>/dev/null | head -n 1 | tr -d '\r')" && \
+       [ "$cid_after" = "$CLUSTER_ID" ] && [ "$got_ki07" = "$PERSIST_MSG" ]; then
+        set_test_status "KI07" "PASS" "Repeated startup preserved exact Cluster ID (${CLUSTER_ID}) and persisted payload"
     else
-        set_test_status "KI07" "FAIL" "Cluster ID changed on repeated startup (${CLUSTER_ID} -> ${cid_after})"
+        set_test_status "KI07" "FAIL" "Repeated startup check failed (cid=${cid_after} expected=${CLUSTER_ID}, payload=${got_ki07})"
     fi
 else
     set_test_status "KI07" "FAIL" "Repeated startup failed"
 fi
 
 # ==============================================================================
-# KI08: Stop/Start Preserves Messages & Cluster ID
+# KI08: Stop/Start Preserves Messages & Cluster ID (R07)
 # ==============================================================================
 CURRENT_TEST_ID="KI08"
 "${REPO_ROOT}/scripts/stop-cluster.sh" stop
 "${REPO_ROOT}/scripts/start-cluster.sh" --core-only
+cid_stop_start="$("${REPO_ROOT}/scripts/health-check.sh" --json 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("cluster_id") or "")' 2>/dev/null || true)"
 got_msg=""
-if got_msg="$(kiq_compose_timeout 25 exec -T kafka-1 kafka-console-consumer \
-    --bootstrap-server kafka-1:19092 --topic "$PERSIST_TOPIC" \
-    --from-beginning --max-messages 1 --timeout-ms 15000 2>/dev/null | head -n 1 | tr -d '\r')" && \
+if [ "$cid_stop_start" = "$CLUSTER_ID" ] && \
+   got_msg="$(kiq_compose_timeout 25 exec -T kafka-1 kafka-console-consumer \
+       --bootstrap-server kafka-1:19092 --topic "$PERSIST_TOPIC" \
+       --from-beginning --max-messages 1 --timeout-ms 15000 2>/dev/null | head -n 1 | tr -d '\r')" && \
    [ "$got_msg" = "$PERSIST_MSG" ]; then
-    set_test_status "KI08" "PASS" "Stop/start preserved Kafka data and KRaft Cluster ID"
+    set_test_status "KI08" "PASS" "Stop/start preserved exact Cluster ID (${CLUSTER_ID}) and persisted Kafka payload"
 else
-    set_test_status "KI08" "FAIL" "Expected '${PERSIST_MSG}' after stop/start, got '${got_msg}'"
+    set_test_status "KI08" "FAIL" "Stop/start check failed (cid=${cid_stop_start}, expected=${CLUSTER_ID}; payload=${got_msg})"
 fi
 
 # ==============================================================================
-# KI09 & KI10: Down/Up Preserves Controller Metadata, Broker Data, Topic Config & Offsets
+# KI09 & KI10: Down/Up Preserves Controller Metadata, Broker Data, Topic Config & Exact Offsets (R07)
 # ==============================================================================
 CURRENT_TEST_ID="KI09"
 "${REPO_ROOT}/scripts/stop-cluster.sh" down
@@ -502,17 +532,19 @@ fi
 
 CURRENT_TEST_ID="KI10"
 cg_desc=""
+POST_UP_OFFSET=""
 if "${REPO_ROOT}/scripts/create-topics.sh" --verify-only && \
    cg_desc="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-consumer-groups \
        --bootstrap-server kafka-1:19092 --describe --group "$PERSIST_GROUP" 2>&1)" && \
-   printf "%s\n" "$cg_desc" | grep -q "$PERSIST_TOPIC"; then
-    set_test_status "KI10" "PASS" "Topic configurations and committed consumer group offsets survived down/up"
+   POST_UP_OFFSET="$(parse_group_committed_offset_sum "$cg_desc" "$PERSIST_TOPIC" 2>/dev/null || echo "")" && \
+   [ -n "$PRE_DOWN_OFFSET" ] && [ "$PRE_DOWN_OFFSET" -ge 1 ] && [ "$POST_UP_OFFSET" = "$PRE_DOWN_OFFSET" ]; then
+    set_test_status "KI10" "PASS" "Topic configs verified and exact committed consumer offset (${POST_UP_OFFSET}) survived down/up"
 else
-    set_test_status "KI10" "FAIL" "Topic config or consumer group offset survival failed"
+    set_test_status "KI10" "FAIL" "Topic config or exact offset survival failed (pre=${PRE_DOWN_OFFSET:-unset}, post=${POST_UP_OFFSET:-unset})"
 fi
 
 # ==============================================================================
-# KI11 & KI12: Committed & Aborted Transaction Verification (read_committed)
+# KI11 & KI12: Committed & Aborted Transaction Isolation Verification (R06)
 # ==============================================================================
 CURRENT_TEST_ID="KI11"
 TX_TOPIC="kiq-kraft-tx-${TEST_RUN_ID}"
@@ -520,35 +552,49 @@ kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-topics --cr
     --bootstrap-server kafka-1:19092 --topic "$TX_TOPIC" \
     --partitions 3 --replication-factor 3 --config min.insync.replicas=2 >/dev/null
 
+# Verify Java runtime & Kafka client classpath prerequisite in selected image (R06)
+TX_PREREQ_OK=true
+if ! kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" run --rm \
+    --entrypoint sh "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
+    -c 'command -v java >/dev/null 2>&1 && ls /usr/share/java/kafka/kafka-clients-*.jar >/dev/null 2>&1' >/dev/null 2>&1; then
+    TX_PREREQ_OK=false
+fi
+
 TX_OUT=""
-TX_RC=0
-if TX_OUT="$(kiq_docker_timeout 60 run --rm \
-    --network "$(kiq_project_network_name)" \
-    -v "${REPO_ROOT}/tests/fixtures:/fixtures:ro" \
-    "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
-    java -cp "/usr/share/java/kafka/*" /fixtures/KraftTxProbe.java \
-        "kafka-1:19092,kafka-2:19093,kafka-3:19094" \
-        "$TX_TOPIC" "kiq-tx-${TEST_RUN_ID}" \
-        "tx-committed-${TEST_RUN_ID}" "tx-aborted-${TEST_RUN_ID}" 2>&1)"; then
-    TX_RC=0
+TX_RC=1
+TX_JSON_LINE=""
+if [ "$TX_PREREQ_OK" = "false" ]; then
+    set_test_status "KI11" "FAIL" "Transaction probe prerequisite failed: java or kafka-clients JAR missing in cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}"
+    set_test_status "KI12" "FAIL" "Transaction probe prerequisite failed: java or kafka-clients JAR missing in cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}"
 else
-    TX_RC=$?
-fi
+    if TX_OUT="$(kiq_docker_timeout 90 run --rm \
+        --network "$(kiq_project_network_name)" \
+        -v "${REPO_ROOT}/tests/fixtures:/fixtures:ro" \
+        "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
+        java -cp "/usr/share/java/kafka/*" /fixtures/KraftTxProbe.java \
+            "kafka-1:19092,kafka-2:19093,kafka-3:19094" \
+            "$TX_TOPIC" "kiq-tx-${TEST_RUN_ID}" \
+            "tx-committed-${TEST_RUN_ID}" "tx-aborted-${TEST_RUN_ID}" "tx-sentinel-${TEST_RUN_ID}" 2>&1)"; then
+        TX_RC=0
+    else
+        TX_RC=$?
+    fi
 
-TX_JSON_LINE="$(printf "%s\n" "$TX_OUT" | grep -E '^\{.*committed_visible.*\}$' | tail -n 1 || true)"
-if [ "$TX_RC" -eq 0 ] && [ -n "$TX_JSON_LINE" ] && \
-   python3 -c 'import json, sys; d=json.loads(sys.argv[1]); assert d["committed_visible"] is True' "$TX_JSON_LINE" 2>/dev/null; then
-    set_test_status "KI11" "PASS" "Committed transactional record consumed under read_committed (${TX_JSON_LINE})"
-else
-    set_test_status "KI11" "FAIL" "Committed transaction verification failed (rc=${TX_RC})"
-fi
+    TX_JSON_LINE="$(printf "%s\n" "$TX_OUT" | grep -E '^\{.*aborted_visible_read_committed.*\}$' | tail -n 1 || true)"
+    if [ "$TX_RC" -eq 0 ] && [ -n "$TX_JSON_LINE" ] && \
+       python3 -c 'import json, sys; d=json.loads(sys.argv[1]); assert d["committed_visible"] is True and d["sentinel_visible"] is True' "$TX_JSON_LINE" 2>/dev/null; then
+        set_test_status "KI11" "PASS" "Committed transactional record and post-abort sentinel consumed on partition 0 under read_committed (${TX_JSON_LINE})"
+    else
+        set_test_status "KI11" "FAIL" "Committed transaction verification failed (rc=${TX_RC})"
+    fi
 
-CURRENT_TEST_ID="KI12"
-if [ "$TX_RC" -eq 0 ] && [ -n "$TX_JSON_LINE" ] && \
-   python3 -c 'import json, sys; d=json.loads(sys.argv[1]); assert d["aborted_visible"] is False' "$TX_JSON_LINE" 2>/dev/null; then
-    set_test_status "KI12" "PASS" "Aborted transactional record hidden under read_committed (${TX_JSON_LINE})"
-else
-    set_test_status "KI12" "FAIL" "Aborted transaction isolation verification failed (rc=${TX_RC})"
+    CURRENT_TEST_ID="KI12"
+    if [ "$TX_RC" -eq 0 ] && [ -n "$TX_JSON_LINE" ] && \
+       python3 -c 'import json, sys; d=json.loads(sys.argv[1]); assert d["uncommitted_saw_aborted"] is True and d["sentinel_visible"] is True and d["aborted_visible_read_committed"] is False' "$TX_JSON_LINE" 2>/dev/null; then
+        set_test_status "KI12" "PASS" "Positive control (read_uncommitted) saw aborted record on partition 0 while read_committed hid it through sentinel barrier (${TX_JSON_LINE})"
+    else
+        set_test_status "KI12" "FAIL" "Aborted transaction isolation verification failed (rc=${TX_RC})"
+    fi
 fi
 
 # ==============================================================================
@@ -604,44 +650,64 @@ else
 fi
 
 # ==============================================================================
-# KI17: Actual Container CPU, Memory & Heap Limits Match Active Profile (Controllers & Brokers)
+# KI17: Actual Container CPU, Memory & Heap Limits Match Active Profile on ALL 6 Nodes (R07)
 # ==============================================================================
 CURRENT_TEST_ID="KI17"
-b1_cid="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" ps -q kafka-1)"
-c1_cid="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" ps -q kafka-controller-1)"
 b_mem_b="$(kiq_size_to_bytes "$KAFKA_MEMORY_LIMIT")"
 c_mem_b="$(kiq_size_to_bytes "$KRAFT_CONTROLLER_MEMORY_LIMIT")"
-if python3 -c '
+ki17_ok=true
+ki17_err=""
+for svc in kafka-1 kafka-2 kafka-3 kafka-controller-1 kafka-controller-2 kafka-controller-3; do
+    scid="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" ps -q "$svc")"
+    if [ -z "$scid" ]; then
+        ki17_ok=false; ki17_err="missing container ID for ${svc}"; break
+    fi
+    if [[ "$svc" == kafka-controller-* ]]; then
+        exp_m="$c_mem_b"; exp_c="$KRAFT_CONTROLLER_CPU_LIMIT"; exp_h="$KRAFT_CONTROLLER_HEAP_SIZE"
+    else
+        exp_m="$b_mem_b"; exp_c="$KAFKA_CPU_LIMIT"; exp_h="$KAFKA_HEAP_SIZE"
+    fi
+    if ! chk_err="$(python3 -c '
 import json, sys
-b_info = json.loads(sys.argv[1])[0]
-c_info = json.loads(sys.argv[2])[0]
-b_mem, b_cpu, b_heap = int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
-c_mem, c_cpu, c_heap = int(sys.argv[6]), float(sys.argv[7]), sys.argv[8]
-assert b_info["HostConfig"]["Memory"] == b_mem
-assert abs(b_info["HostConfig"]["NanoCpus"] - int(round(b_cpu * 1e9))) <= 1000
-assert f"KAFKA_HEAP_OPTS=-Xmx{b_heap} -Xms{b_heap}" in b_info["Config"]["Env"]
-assert c_info["HostConfig"]["Memory"] == c_mem
-assert abs(c_info["HostConfig"]["NanoCpus"] - int(round(c_cpu * 1e9))) <= 1000
-assert f"KAFKA_HEAP_OPTS=-Xmx{c_heap} -Xms{c_heap}" in c_info["Config"]["Env"]
-' "$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" inspect "$b1_cid")" \
-  "$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" inspect "$c1_cid")" \
-  "$b_mem_b" "$KAFKA_CPU_LIMIT" "$KAFKA_HEAP_SIZE" \
-  "$c_mem_b" "$KRAFT_CONTROLLER_CPU_LIMIT" "$KRAFT_CONTROLLER_HEAP_SIZE"; then
-    set_test_status "KI17" "PASS" "Broker and controller container CPU/memory/heap limits match active profile (${RESOURCE_PROFILE})"
+svc, raw, exp_mem, exp_cpu, exp_heap = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
+info = json.loads(raw)[0]
+hc = info["HostConfig"]
+actual_m = hc["Memory"]
+assert actual_m == exp_mem, f"{svc} Memory={actual_m} != {exp_mem}"
+assert abs(hc["NanoCpus"] - int(round(exp_cpu * 1e9))) <= 1000, f"{svc} NanoCpus mismatch"
+assert f"KAFKA_HEAP_OPTS=-Xmx{exp_heap} -Xms{exp_heap}" in info["Config"]["Env"], f"{svc} missing heap {exp_heap}"
+' "$svc" "$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" inspect "$scid")" "$exp_m" "$exp_c" "$exp_h" 2>&1)"; then
+        ki17_ok=false; ki17_err="$chk_err"; break
+    fi
+done
+if [ "$ki17_ok" = "true" ]; then
+    set_test_status "KI17" "PASS" "All 3 brokers and all 3 controllers match active profile (${RESOURCE_PROFILE}) CPU/memory/heap limits"
 else
-    set_test_status "KI17" "FAIL" "Container resource limits did not match active profile"
+    set_test_status "KI17" "FAIL" "Container resource limit verification failed: ${ki17_err}"
 fi
 
 # ==============================================================================
-# KI19: Cross-Mode Operations Reject Wrong Target Without Mutation
+# KI19: Cross-Mode Operations Reach Ownership Guard & Reject Without Mutation (R07)
 # ==============================================================================
 CURRENT_TEST_ID="KI19"
-if ! KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME" \
-    "${REPO_ROOT}/scripts/stop-cluster.sh" stop >/dev/null 2>&1 && \
-   "${REPO_ROOT}/scripts/health-check.sh" --quiet >/dev/null 2>&1; then
-    set_test_status "KI19" "PASS" "Cross-mode ZooKeeper stop against live KRaft project rejected with zero mutation"
+xm_rc=0
+xm_out=""
+# Unset KIQ_COMPOSE_FILE explicitly so ZooKeeper mode resolves docker-compose.yml and hits
+# kiq_verify_project_identity cross-mode guard (not a Compose-file override error)
+if xm_out="$(env -u KIQ_COMPOSE_FILE KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" stop 2>&1)"; then
+    xm_rc=0
 else
-    set_test_status "KI19" "FAIL" "Cross-mode protection failed"
+    xm_rc=$?
+fi
+running_after_xm="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps \
+    --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+    --format '{{.ID}}' | awk 'NF{c++} END{print c+0}')"
+if [ "$xm_rc" -ne 0 ] && printf "%s" "$xm_out" | grep -qi "Cross-mode" && \
+   [ "$running_after_xm" -ge 6 ] && "${REPO_ROOT}/scripts/health-check.sh" --quiet >/dev/null 2>&1; then
+    set_test_status "KI19" "PASS" "Cross-mode ZooKeeper stop rejected by ownership guard with explicit Cross-mode error (all 6 KRaft nodes untouched)"
+else
+    set_test_status "KI19" "FAIL" "Cross-mode protection failed (rc=${xm_rc}, running=${running_after_xm}, out=$(printf "%s" "$xm_out" | head -n 1))"
 fi
 
 # ==============================================================================
@@ -738,9 +804,10 @@ else
 fi
 
 # ==============================================================================
-# KI20: Guarded Disposable KRaft Purge
+# KI20: Guarded Disposable KRaft Purge + Identity Absence + Unrelated Volume Preservation (R07, R08)
 # ==============================================================================
 CURRENT_TEST_ID="KI20"
+expected_id_file="$(kiq_kraft_identity_file "$CUR_DAEMON_ID" "$COMPOSE_PROJECT_NAME")"
 if kiq_verify_run_manifest "$MANIFEST_FILE" "$TEST_RUN_ID" && \
    "${REPO_ROOT}/scripts/stop-cluster.sh" purge \
        --confirm-project "$COMPOSE_PROJECT_NAME" \
@@ -749,10 +816,22 @@ if kiq_verify_run_manifest "$MANIFEST_FILE" "$TEST_RUN_ID" && \
     CLEANUP_COMPLETED=true
     rm -f "$MANIFEST_FILE" || true
     rem_vols="$(kiq_list_owned_volumes standard | awk 'NF{c++} END{print c+0}')"
-    if [ "$rem_vols" -eq 0 ]; then
-        set_test_status "KI20" "PASS" "Guarded KRaft purge removed all 6 disposable volumes and persisted identity record"
+    post_all_vols="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume ls --format '{{.Name}}' 2>/dev/null || true)"
+    unrelated_intact=true
+    if [ -n "$PRE_EXISTING_VOLS" ]; then
+        while IFS= read -r pv; do
+            [ -z "$pv" ] && continue
+            if ! printf "%s\n" "$post_all_vols" | awk -v v="$pv" '$0 == v {found=1; exit} END {exit found ? 0 : 1}'; then
+                unrelated_intact=false
+                break
+            fi
+        done <<< "$PRE_EXISTING_VOLS"
+    fi
+    if [ "$rem_vols" -eq 0 ] && [ ! -e "$expected_id_file" ] && [ "$unrelated_intact" = "true" ]; then
+        set_test_status "KI20" "PASS" "Guarded KRaft purge removed all 6 disposable volumes and persisted identity record; all unrelated volumes untouched"
     else
-        set_test_status "KI20" "FAIL" "Expected 0 remaining KRaft volumes after purge, found ${rem_vols}"
+        CLEANUP_FAILED=true
+        set_test_status "KI20" "FAIL" "KI20 verification failed (rem_vols=${rem_vols}, id_file_exists=$([ -e "$expected_id_file" ] && echo true || echo false), unrelated_intact=${unrelated_intact})"
     fi
 else
     CLEANUP_FAILED=true
