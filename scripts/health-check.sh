@@ -73,11 +73,21 @@ set_severity() {
 # Accumulators for JSON serialization (tab-delimited lines)
 SERVICE_ROWS=""
 ZK_ROWS=""
+CTRL_ROWS=""
+CTRL_REPL_ROWS=""
 BROKER_ROWS=""
 AUX_ROWS=""
 RESOURCE_ROWS=""
 
 CLUSTER_ID=""
+QUORUM_CLUSTER_ID=""
+QUORUM_LEADER_ID="null"
+QUORUM_LEADER_EPOCH="null"
+QUORUM_HIGH_WATERMARK="null"
+QUORUM_MAX_FOLLOWER_LAG="null"
+QUORUM_MAX_FOLLOWER_LAG_TIME_MS="null"
+QUORUM_CURRENT_VOTERS=""
+QUORUM_STATUS="not_applicable"
 REGISTERED_BROKER_IDS=""
 TOPIC_COUNT="null"
 URP_COUNT="null"
@@ -97,18 +107,22 @@ emit_and_exit() {
     esac
 
     if [ "$OUTPUT_JSON" = "true" ]; then
-        python3 - "$OVERALL_STATE" "$exit_code" "${COMPOSE_PROJECT_NAME:-}" "${CLUSTER_ID:-}" \
+        python3 - "$OVERALL_STATE" "$exit_code" "${KAFKA_RUNTIME:-zookeeper}" "${COMPOSE_PROJECT_NAME:-}" "${CLUSTER_ID:-}" \
             "${REGISTERED_BROKER_IDS:-}" "$PARTITION_QUERY_STATUS" \
             "$TOPIC_COUNT" "$URP_COUNT" "$OFFLINE_COUNT" "$UNDER_MIN_ISR_COUNT" "$CONSUMER_GROUP_COUNT" \
-            "$SERVICE_ROWS" "$ZK_ROWS" "$BROKER_ROWS" "$AUX_ROWS" "$RESOURCE_ROWS" "$REASONS" <<'PYEOF'
+            "$SERVICE_ROWS" "$ZK_ROWS" "$BROKER_ROWS" "$AUX_ROWS" "$RESOURCE_ROWS" "$REASONS" \
+            "$QUORUM_STATUS" "$QUORUM_CLUSTER_ID" "$QUORUM_LEADER_ID" "$QUORUM_LEADER_EPOCH" \
+            "$QUORUM_HIGH_WATERMARK" "$QUORUM_MAX_FOLLOWER_LAG" "$QUORUM_MAX_FOLLOWER_LAG_TIME_MS" \
+            "$QUORUM_CURRENT_VOTERS" "$CTRL_ROWS" "$CTRL_REPL_ROWS" <<'PYEOF'
 import json
 import sys
 
 (
-    state, exit_code, project, cluster_id, reg_ids, part_status,
+    state, exit_code, runtime_mode, project, cluster_id, reg_ids, part_status,
     topic_cnt, urp_cnt, offline_cnt, under_isr_cnt, cg_cnt,
-    svc_raw, zk_raw, broker_raw, aux_raw, res_raw, reasons_raw
-) = sys.argv[1:18]
+    svc_raw, zk_raw, broker_raw, aux_raw, res_raw, reasons_raw,
+    q_status, q_cid, q_leader, q_epoch, q_hwm, q_lag, q_lag_ms, q_voters, ctrl_raw, repl_raw
+) = sys.argv[1:29]
 
 def parse_int_or_none(v):
     if v in ("", "null", "None"):
@@ -131,16 +145,17 @@ def parse_rows(raw, keys):
     return out
 
 reg_list = [int(x) for x in reg_ids.split() if x.isdigit()]
+voter_list = [int(x) for x in q_voters.split() if x.isdigit()]
 reasons = parse_rows(reasons_raw, ["severity", "message"])
 
 payload = {
+    "runtime_mode": runtime_mode,
     "state": state,
     "exit_code": int(exit_code),
     "project": project,
-    "cluster_id": cluster_id or None,
+    "cluster_id": cluster_id or q_cid or None,
     "registered_broker_ids": sorted(set(reg_list)),
     "required_services": parse_rows(svc_raw, ["service", "state", "status", "container_id"]),
-    "zookeeper_ensemble": parse_rows(zk_raw, ["service", "reachable", "mode", "detail"]),
     "kafka_brokers": parse_rows(broker_raw, ["service", "broker_id", "reachable", "cluster_id", "visible_brokers", "detail"]),
     "partitions": {
         "query_status": part_status,
@@ -154,10 +169,28 @@ payload = {
     "resources": parse_rows(res_raw, ["service", "cpu_perc", "mem_usage", "disk_usage", "disk_avail"]),
     "findings": reasons,
 }
+
+if runtime_mode == "kraft":
+    payload["controller_quorum"] = {
+        "status": q_status,
+        "cluster_id": q_cid or None,
+        "expected_voter_ids": [101, 102, 103],
+        "leader_id": parse_int_or_none(q_leader),
+        "leader_epoch": parse_int_or_none(q_epoch),
+        "high_watermark": parse_int_or_none(q_hwm),
+        "max_follower_lag": parse_int_or_none(q_lag),
+        "max_follower_lag_time_ms": parse_int_or_none(q_lag_ms),
+        "current_voter_ids": sorted(set(voter_list)),
+        "controllers": parse_rows(ctrl_raw, ["service", "node_id", "reachable", "cluster_id", "leader_id", "voters", "detail"]),
+        "replication": parse_rows(repl_raw, ["node_id", "log_end_offset", "lag", "last_fetch_ts", "last_caught_up_ts", "status"]),
+    }
+else:
+    payload["zookeeper_ensemble"] = parse_rows(zk_raw, ["service", "reachable", "mode", "detail"])
+
 print(json.dumps(payload, indent=2))
 PYEOF
     elif [ "$QUIET_MODE" = "true" ]; then
-        printf "STATE=%s PROJECT=%s CLUSTER_ID=%s\n" "$OVERALL_STATE" "${COMPOSE_PROJECT_NAME:-unknown}" "${CLUSTER_ID:-unknown}"
+        printf "RUNTIME=%s STATE=%s PROJECT=%s CLUSTER_ID=%s\n" "${KAFKA_RUNTIME:-zookeeper}" "$OVERALL_STATE" "${COMPOSE_PROJECT_NAME:-unknown}" "${CLUSTER_ID:-${QUORUM_CLUSTER_ID:-unknown}}"
     else
         printf "\n"
         case "$OVERALL_STATE" in
@@ -207,7 +240,7 @@ if ! id_err="$(kiq_verify_project_identity 2>&1)"; then
     emit_and_exit
 fi
 
-info_print "${KIQ_BLUE}=== KIQ-PR01 Cluster Health Qualification (project: ${COMPOSE_PROJECT_NAME}) ===${KIQ_NC}"
+info_print "${KIQ_BLUE}=== KIQ Cluster Health Qualification (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}) ===${KIQ_NC}"
 
 # ------------------------------------------------------------------------------
 # A. Docker Service State (structured query, not human-readable table parsing)
@@ -254,59 +287,286 @@ for svc in $KIQ_REQUIRED_SERVICES; do
 done
 
 if [ "$REQ_RUNNING_COUNT" -eq 0 ]; then
-    set_severity "UNHEALTHY" "No required ZooKeeper or Kafka services are running for project '${COMPOSE_PROJECT_NAME}'"
+    set_severity "UNHEALTHY" "No required control-plane or Kafka broker services are running for project '${COMPOSE_PROJECT_NAME}'"
 fi
 
 # ------------------------------------------------------------------------------
-# B. ZooKeeper Ensemble Health (srvr mode verification, not ruok alone)
+# B. Control Plane Health (KRaft Metadata Quorum OR Legacy ZooKeeper Ensemble)
 # ------------------------------------------------------------------------------
-info_print "\n${KIQ_YELLOW}B. ZooKeeper Ensemble${KIQ_NC}"
+if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+    info_print "\n${KIQ_YELLOW}B. KRaft Controller Metadata Quorum${KIQ_NC}"
 
-ZK_REACHABLE=0
-ZK_LEADERS=0
-ZK_FOLLOWERS=0
+    CTRL_REACHABLE=0
+    CTRL_DIAG_ERRORS=0
+    ACTIVE_CTRL=""
+    QUORUM_STATUS="unhealthy"
 
-for i in 1 2 3; do
-    svc="zookeeper-${i}"
-    row="$(lookup_service_row "$svc")"
-    st=""
-    [ -n "$row" ] && IFS='|' read -r st _ _ <<< "$row"
+    for i in 1 2 3; do
+        svc="kafka-controller-${i}"
+        nid=$((100 + i))
+        row="$(lookup_service_row "$svc")"
+        st=""
+        [ -n "$row" ] && IFS='|' read -r st _ _ <<< "$row"
 
-    if [ "$st" != "running" ]; then
-        ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"false"$'\t'"unavailable"$'\t'"container not running"$'\n'
-        info_print "  ${KIQ_RED}✗ ${svc}: container not running${KIQ_NC}"
-        continue
-    fi
-
-    srvr_out=""
-    if srvr_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$svc" sh -c "echo srvr | nc localhost 2181" 2>&1)"; then
-        zk_mode="$(printf "%s\n" "$srvr_out" | awk -F': ' '/^Mode:/ {gsub(/\r/, "", $2); print $2; exit}')"
-        if [ "$zk_mode" = "leader" ]; then
-            ZK_REACHABLE=$((ZK_REACHABLE + 1))
-            ZK_LEADERS=$((ZK_LEADERS + 1))
-            ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"true"$'\t'"leader"$'\t'"ensemble leader"$'\n'
-            info_print "  ${KIQ_GREEN}✓ ${svc}: leader${KIQ_NC}"
-        elif [ "$zk_mode" = "follower" ]; then
-            ZK_REACHABLE=$((ZK_REACHABLE + 1))
-            ZK_FOLLOWERS=$((ZK_FOLLOWERS + 1))
-            ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"true"$'\t'"follower"$'\t'"ensemble follower"$'\n'
-            info_print "  ${KIQ_GREEN}✓ ${svc}: follower${KIQ_NC}"
-        else
-            ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"false"$'\t'"${zk_mode:-invalid}"$'\t'"unexpected srvr mode"$'\n'
-            info_print "  ${KIQ_RED}✗ ${svc}: unexpected mode '${zk_mode:-none}'${KIQ_NC}"
-            set_severity "DEGRADED" "${svc} reported unexpected ZooKeeper mode '${zk_mode:-none}'"
+        if [ "$st" != "running" ]; then
+            CTRL_ROWS="${CTRL_ROWS}${svc}"$'\t'"${nid}"$'\t'"false"$'\t'""$'\t'""$'\t'""$'\t'"container not running"$'\n'
+            info_print "  ${KIQ_RED}✗ ${svc} (id=${nid}): container not running${KIQ_NC}"
+            continue
         fi
-    else
-        ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"false"$'\t'"unreachable"$'\t'"srvr query failed"$'\n'
-        info_print "  ${KIQ_RED}✗ ${svc}: srvr query failed${KIQ_NC}"
-    fi
-done
 
-ZK_VOTING=$((ZK_LEADERS + ZK_FOLLOWERS))
-if [ "$ZK_LEADERS" -ne 1 ] || [ "$ZK_VOTING" -lt 2 ]; then
-    set_severity "UNHEALTHY" "ZooKeeper quorum unhealthy (leaders=${ZK_LEADERS}, followers=${ZK_FOLLOWERS}, reachable=${ZK_REACHABLE}/3)"
-elif [ "$ZK_REACHABLE" -lt 3 ]; then
-    set_severity "DEGRADED" "ZooKeeper ensemble degraded (${ZK_REACHABLE}/3 voting nodes reachable; strict baseline requires 3/3)"
+        q_out=""
+        if ! q_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$svc" \
+            kafka-metadata-quorum --bootstrap-controller "localhost:9093" describe --status 2>&1)"; then
+            CTRL_DIAG_ERRORS=$((CTRL_DIAG_ERRORS + 1))
+            CTRL_ROWS="${CTRL_ROWS}${svc}"$'\t'"${nid}"$'\t'"false"$'\t'""$'\t'""$'\t'""$'\t'"quorum status query failed"$'\n'
+            info_print "  ${KIQ_RED}✗ ${svc} (id=${nid}): kafka-metadata-quorum describe --status failed${KIQ_NC}"
+            set_severity "UNKNOWN" "${svc} failed kafka-metadata-quorum describe --status"
+            continue
+        fi
+
+        q_parsed=""
+        if ! q_parsed="$(python3 -c '
+import json, re, sys
+raw = sys.argv[1]
+err_re = re.compile(r"\b(ERROR|Exception|Timed out|Disconnect|Error while executing|Broker may not be available)\b")
+for line in raw.splitlines():
+    if err_re.search(line):
+        print(f"error record in quorum status output: {line.strip()}", file=sys.stderr)
+        sys.exit(1)
+kv = {}
+for line in raw.splitlines():
+    if ":" in line:
+        k, v = line.split(":", 1)
+        kv[k.strip()] = v.strip()
+cid = kv.get("ClusterId", "")
+leader_s = kv.get("LeaderId", "")
+epoch_s = kv.get("LeaderEpoch", "null")
+hwm_s = kv.get("HighWatermark", "null")
+lag_s = kv.get("MaxFollowerLag", "null")
+lag_ms_s = kv.get("MaxFollowerLagTimeMs", "null")
+voters_s = kv.get("CurrentVoters", "")
+if not cid:
+    print("missing ClusterId in quorum status output", file=sys.stderr)
+    sys.exit(1)
+try:
+    leader = int(leader_s)
+except ValueError:
+    print(f"invalid LeaderId={leader_s!r}", file=sys.stderr)
+    sys.exit(1)
+voters = []
+try:
+    pv = json.loads(voters_s)
+    if isinstance(pv, list):
+        for item in pv:
+            if isinstance(item, int):
+                voters.append(item)
+            elif isinstance(item, dict) and "id" in item:
+                voters.append(int(item["id"]))
+except Exception:
+    voters = [int(x) for x in re.findall(r"\b([0-9]+)\b", voters_s)]
+if not voters:
+    print("missing CurrentVoters in quorum status output", file=sys.stderr)
+    sys.exit(1)
+print("|".join([cid, str(leader), epoch_s, hwm_s, lag_s, lag_ms_s, " ".join(str(x) for x in sorted(set(voters)))]))
+' "$q_out" 2>&1)"; then
+            CTRL_DIAG_ERRORS=$((CTRL_DIAG_ERRORS + 1))
+            CTRL_ROWS="${CTRL_ROWS}${svc}"$'\t'"${nid}"$'\t'"false"$'\t'""$'\t'""$'\t'""$'\t'"malformed quorum output: ${q_parsed}"$'\n'
+            info_print "  ${KIQ_RED}✗ ${svc} (id=${nid}): malformed quorum output (${q_parsed})${KIQ_NC}"
+            set_severity "UNKNOWN" "${svc} returned malformed/error quorum status: ${q_parsed}"
+            continue
+        fi
+
+        c_cid=""; c_leader=""; c_epoch=""; c_hwm=""; c_lag=""; c_lag_ms=""; c_voters=""
+        IFS='|' read -r c_cid c_leader c_epoch c_hwm c_lag c_lag_ms c_voters <<< "$q_parsed"
+
+        if [ -z "$QUORUM_CLUSTER_ID" ]; then
+            QUORUM_CLUSTER_ID="$c_cid"
+        elif [ "$QUORUM_CLUSTER_ID" != "$c_cid" ]; then
+            set_severity "UNHEALTHY" "Controller quorum Cluster ID split: ${svc} reported '${c_cid}' vs '${QUORUM_CLUSTER_ID}'"
+        fi
+
+        if [ "$QUORUM_LEADER_ID" = "null" ]; then
+            QUORUM_LEADER_ID="$c_leader"
+            QUORUM_LEADER_EPOCH="$c_epoch"
+            QUORUM_HIGH_WATERMARK="$c_hwm"
+            QUORUM_MAX_FOLLOWER_LAG="$c_lag"
+            QUORUM_MAX_FOLLOWER_LAG_TIME_MS="$c_lag_ms"
+            QUORUM_CURRENT_VOTERS="$c_voters"
+        else
+            if [ "$QUORUM_LEADER_ID" != "$c_leader" ]; then
+                set_severity "DEGRADED" "Controller quorum leader view inconsistent: ${svc} sees leader=${c_leader} vs ${QUORUM_LEADER_ID}"
+            fi
+            if [ "$QUORUM_CURRENT_VOTERS" != "$c_voters" ]; then
+                set_severity "DEGRADED" "Controller quorum voter view inconsistent: ${svc} sees [${c_voters}] vs [${QUORUM_CURRENT_VOTERS}]"
+            fi
+        fi
+
+        CTRL_REACHABLE=$((CTRL_REACHABLE + 1))
+        if [ -z "$ACTIVE_CTRL" ]; then
+            ACTIVE_CTRL="$svc"
+        fi
+        CTRL_ROWS="${CTRL_ROWS}${svc}"$'\t'"${nid}"$'\t'"true"$'\t'"${c_cid}"$'\t'"${c_leader}"$'\t'"${c_voters}"$'\t'"reachable"$'\n'
+        info_print "  ${KIQ_GREEN}✓ ${svc} (id=${nid}): reachable (leader=${c_leader}, epoch=${c_epoch}, hwm=${c_hwm}, voters=[${c_voters}])${KIQ_NC}"
+    done
+
+    # Query replication table from active controller for per-voter lag evidence
+    if [ -n "$ACTIVE_CTRL" ]; then
+        repl_out=""
+        if repl_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_CTRL" \
+            kafka-metadata-quorum --bootstrap-controller "localhost:9093" describe --replication 2>&1)"; then
+            repl_parsed=""
+            if repl_parsed="$(python3 -c '
+import re, sys
+raw, max_lag = sys.argv[1], int(sys.argv[2])
+err_re = re.compile(r"\b(ERROR|Exception|Timed out|Disconnect|Error while executing)\b")
+lines = [l.strip() for l in raw.splitlines() if l.strip()]
+for l in lines:
+    if err_re.search(l):
+        print(f"error record in quorum replication output: {l}", file=sys.stderr)
+        sys.exit(1)
+header_idx = -1
+cols = []
+for idx, l in enumerate(lines):
+    toks = l.split()
+    if "NodeId" in toks and "Status" in toks:
+        header_idx = idx
+        cols = toks
+        break
+if header_idx < 0:
+    print("missing NodeId/Status header in quorum replication output", file=sys.stderr)
+    sys.exit(1)
+idx_map = {name: i for i, name in enumerate(cols)}
+rows = []
+excessive = []
+for l in lines[header_idx + 1:]:
+    toks = l.split()
+    if len(toks) < len(cols):
+        continue
+    nid = toks[idx_map["NodeId"]]
+    leo = toks[idx_map["LogEndOffset"]] if "LogEndOffset" in idx_map else ""
+    lag = toks[idx_map["Lag"]] if "Lag" in idx_map else ""
+    lf = toks[idx_map["LastFetchTimestamp"]] if "LastFetchTimestamp" in idx_map else ""
+    lc = toks[idx_map["LastCaughtUpTimestamp"]] if "LastCaughtUpTimestamp" in idx_map else ""
+    st = toks[idx_map["Status"]]
+    rows.append("\t".join([nid, leo, lag, lf, lc, st]))
+    if st == "Follower":
+        try:
+            if int(lag) > max_lag:
+                excessive.append(f"node {nid} lag={lag}>{max_lag}")
+        except ValueError:
+            pass
+if not rows:
+    print("no voter rows parsed in quorum replication output", file=sys.stderr)
+    sys.exit(1)
+for r in rows:
+    print("ROW\t" + r)
+if excessive:
+    print("LAG_WARN\t" + "; ".join(excessive))
+' "$repl_out" "$KRAFT_QUORUM_MAX_LAG" 2>&1)"; then
+                while IFS= read -r rline; do
+                    case "$rline" in
+                        ROW$'\t'*)
+                            CTRL_REPL_ROWS="${CTRL_REPL_ROWS}${rline#ROW$'\t'}"$'\n'
+                            ;;
+                        LAG_WARN$'\t'*)
+                            set_severity "DEGRADED" "KRaft metadata follower lag exceeded threshold (${rline#LAG_WARN$'\t'})"
+                            ;;
+                    esac
+                done <<< "$repl_parsed"
+            else
+                set_severity "UNKNOWN" "Malformed kafka-metadata-quorum describe --replication output: ${repl_parsed}"
+            fi
+        else
+            set_severity "UNKNOWN" "Failed to query kafka-metadata-quorum describe --replication via ${ACTIVE_CTRL}"
+        fi
+    fi
+
+    # Evaluate quorum baseline
+    if [ "$CTRL_REACHABLE" -lt 2 ] || [ "$QUORUM_LEADER_ID" = "null" ] || [ "$QUORUM_LEADER_ID" = "-1" ]; then
+        QUORUM_STATUS="unhealthy"
+        set_severity "UNHEALTHY" "KRaft metadata quorum has no active majority/leader (reachable=${CTRL_REACHABLE}/3, leader=${QUORUM_LEADER_ID})"
+    else
+        case "$QUORUM_LEADER_ID" in
+            101|102|103) ;;
+            *)
+                QUORUM_STATUS="unhealthy"
+                set_severity "UNHEALTHY" "KRaft quorum elected unexpected leader ID '${QUORUM_LEADER_ID}' (expected one of 101, 102, 103)"
+                ;;
+        esac
+        if [ "$QUORUM_CURRENT_VOTERS" != "101 102 103" ]; then
+            QUORUM_STATUS="degraded"
+            set_severity "DEGRADED" "KRaft quorum voter mismatch: expected [101 102 103], observed [${QUORUM_CURRENT_VOTERS}]"
+        elif [ "$CTRL_REACHABLE" -lt 3 ]; then
+            QUORUM_STATUS="degraded"
+            set_severity "DEGRADED" "KRaft controller ensemble degraded (${CTRL_REACHABLE}/3 controllers reachable; quorum majority active but strict baseline requires 3/3)"
+        else
+            QUORUM_STATUS="healthy"
+        fi
+        # Check MaxFollowerLag / MaxFollowerLagTimeMs bounded thresholds when numeric
+        if [[ "$QUORUM_MAX_FOLLOWER_LAG" =~ ^[0-9]+$ ]] && [ "$QUORUM_MAX_FOLLOWER_LAG" -gt "$KRAFT_QUORUM_MAX_LAG" ]; then
+            QUORUM_STATUS="degraded"
+            set_severity "DEGRADED" "KRaft MaxFollowerLag=${QUORUM_MAX_FOLLOWER_LAG} exceeds threshold ${KRAFT_QUORUM_MAX_LAG}"
+        fi
+        if [[ "$QUORUM_MAX_FOLLOWER_LAG_TIME_MS" =~ ^[0-9]+$ ]] && [ "$QUORUM_MAX_FOLLOWER_LAG_TIME_MS" -gt "$KRAFT_QUORUM_MAX_LAG_TIME_MS" ]; then
+            QUORUM_STATUS="degraded"
+            set_severity "DEGRADED" "KRaft MaxFollowerLagTimeMs=${QUORUM_MAX_FOLLOWER_LAG_TIME_MS} exceeds threshold ${KRAFT_QUORUM_MAX_LAG_TIME_MS}ms"
+        fi
+    fi
+
+    # Seed CLUSTER_ID from verified quorum so Section C enforces broker/controller identity agreement
+    if [ -n "$QUORUM_CLUSTER_ID" ]; then
+        CLUSTER_ID="$QUORUM_CLUSTER_ID"
+    fi
+else
+    # Legacy ZooKeeper Ensemble Health (srvr mode verification, not ruok alone)
+    info_print "\n${KIQ_YELLOW}B. ZooKeeper Ensemble${KIQ_NC}"
+
+    ZK_REACHABLE=0
+    ZK_LEADERS=0
+    ZK_FOLLOWERS=0
+
+    for i in 1 2 3; do
+        svc="zookeeper-${i}"
+        row="$(lookup_service_row "$svc")"
+        st=""
+        [ -n "$row" ] && IFS='|' read -r st _ _ <<< "$row"
+
+        if [ "$st" != "running" ]; then
+            ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"false"$'\t'"unavailable"$'\t'"container not running"$'\n'
+            info_print "  ${KIQ_RED}✗ ${svc}: container not running${KIQ_NC}"
+            continue
+        fi
+
+        srvr_out=""
+        if srvr_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$svc" sh -c "echo srvr | nc localhost 2181" 2>&1)"; then
+            zk_mode="$(printf "%s\n" "$srvr_out" | awk -F': ' '/^Mode:/ {gsub(/\r/, "", $2); print $2; exit}')"
+            if [ "$zk_mode" = "leader" ]; then
+                ZK_REACHABLE=$((ZK_REACHABLE + 1))
+                ZK_LEADERS=$((ZK_LEADERS + 1))
+                ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"true"$'\t'"leader"$'\t'"ensemble leader"$'\n'
+                info_print "  ${KIQ_GREEN}✓ ${svc}: leader${KIQ_NC}"
+            elif [ "$zk_mode" = "follower" ]; then
+                ZK_REACHABLE=$((ZK_REACHABLE + 1))
+                ZK_FOLLOWERS=$((ZK_FOLLOWERS + 1))
+                ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"true"$'\t'"follower"$'\t'"ensemble follower"$'\n'
+                info_print "  ${KIQ_GREEN}✓ ${svc}: follower${KIQ_NC}"
+            else
+                ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"false"$'\t'"${zk_mode:-invalid}"$'\t'"unexpected srvr mode"$'\n'
+                info_print "  ${KIQ_RED}✗ ${svc}: unexpected mode '${zk_mode:-none}'${KIQ_NC}"
+                set_severity "DEGRADED" "${svc} reported unexpected ZooKeeper mode '${zk_mode:-none}'"
+            fi
+        else
+            ZK_ROWS="${ZK_ROWS}${svc}"$'\t'"false"$'\t'"unreachable"$'\t'"srvr query failed"$'\n'
+            info_print "  ${KIQ_RED}✗ ${svc}: srvr query failed${KIQ_NC}"
+        fi
+    done
+
+    ZK_VOTING=$((ZK_LEADERS + ZK_FOLLOWERS))
+    if [ "$ZK_LEADERS" -ne 1 ] || [ "$ZK_VOTING" -lt 2 ]; then
+        set_severity "UNHEALTHY" "ZooKeeper quorum unhealthy (leaders=${ZK_LEADERS}, followers=${ZK_FOLLOWERS}, reachable=${ZK_REACHABLE}/3)"
+    elif [ "$ZK_REACHABLE" -lt 3 ]; then
+        set_severity "DEGRADED" "ZooKeeper ensemble degraded (${ZK_REACHABLE}/3 voting nodes reachable; strict baseline requires 3/3)"
+    fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -548,10 +808,14 @@ done
 # ------------------------------------------------------------------------------
 # F. Resource & Storage Telemetry (non-blocking)
 # ------------------------------------------------------------------------------
-info_print "\n${KIQ_YELLOW}F. Broker Resource & Storage Telemetry${KIQ_NC}"
+info_print "\n${KIQ_YELLOW}F. Node Resource & Storage Telemetry${KIQ_NC}"
 
-for i in 1 2 3; do
-    svc="kafka-${i}"
+TELEMETRY_SERVICES="kafka-1 kafka-2 kafka-3"
+if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+    TELEMETRY_SERVICES="kafka-controller-1 kafka-controller-2 kafka-controller-3 kafka-1 kafka-2 kafka-3"
+fi
+
+for svc in $TELEMETRY_SERVICES; do
     row="$(lookup_service_row "$svc")"
     st="" cid=""
     [ -n "$row" ] && IFS='|' read -r st _ cid <<< "$row"

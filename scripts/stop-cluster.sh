@@ -23,6 +23,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/kraft-storage.sh
+. "${SCRIPT_DIR}/lib/kraft-storage.sh"
 
 ACTION="stop"
 CONFIRM_ARG="${CONFIRM_PROJECT:-}"
@@ -92,7 +94,7 @@ kiq_detect_compose_cmd
 case "$ACTION" in
     stop)
         kiq_verify_project_identity standard
-        kiq_log_info "=== Stopping Kafka Cluster (project: ${COMPOSE_PROJECT_NAME}) ==="
+        kiq_log_info "=== Stopping Kafka Cluster (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}) ==="
         if ! running_ids="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps \
             --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
             --format '{{.ID}}' 2>&1)"; then
@@ -103,14 +105,25 @@ case "$ACTION" in
             kiq_log_ok "No running containers for project '${COMPOSE_PROJECT_NAME}' (data volumes preserved)"
             exit 0
         fi
-        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            # Stop auxiliary + brokers BEFORE controllers so controlled broker shutdown completes
+            # while the metadata quorum remains available (WP02.5).
+            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop kafka-ui jmx-exporter kafka-1 kafka-2 kafka-3
+            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop kafka-controller-1 kafka-controller-2 kafka-controller-3
+        else
+            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop
+        fi
         kiq_log_ok "All services stopped for project '${COMPOSE_PROJECT_NAME}' (containers and data volumes preserved)"
         ;;
 
     down)
         kiq_verify_project_identity standard
-        kiq_log_info "=== Removing Containers & Network (project: ${COMPOSE_PROJECT_NAME}, volumes PRESERVED) ==="
-        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down --remove-orphans
+        kiq_log_info "=== Removing Containers & Network (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}, volumes PRESERVED) ==="
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop kafka-ui jmx-exporter kafka-1 kafka-2 kafka-3 >/dev/null 2>&1 || true
+        fi
+        # Do NOT pass --remove-orphans (WP02.3: never silently remove foreign-mode containers)
+        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down
         kiq_log_ok "Project containers and network removed; persistent data volumes preserved"
         ;;
 
@@ -236,8 +249,8 @@ for name, spec in vols.items():
             done <<< "$owned_vols"
         fi
 
-        # 5. Remove project containers and network WITHOUT -v (bounded)
-        if ! kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down --remove-orphans; then
+        # 5. Remove project containers and network WITHOUT -v or --remove-orphans (bounded)
+        if ! kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down; then
             kiq_log_err "Purge aborted: failed to bring down project containers/network before volume deletion"
             exit 1
         fi
@@ -273,6 +286,11 @@ for name, spec in vols.items():
             exit 1
         fi
 
-        kiq_log_ok "Purge complete for project '${COMPOSE_PROJECT_NAME}' (${removed_count} owned volume(s) removed; unrelated resources untouched)"
+        # Remove persisted KRaft identity record ONLY after all verified KRaft volumes are deleted
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            kiq_kraft_remove_identity_record
+        fi
+
+        kiq_log_ok "Purge complete for project '${COMPOSE_PROJECT_NAME}' (runtime=${KAFKA_RUNTIME}, ${removed_count} owned volume(s) removed; unrelated resources untouched)"
         ;;
 esac
