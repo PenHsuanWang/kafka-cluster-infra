@@ -29,7 +29,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/kraft-storage.sh
 . "${SCRIPT_DIR}/lib/kraft-storage.sh"
 
-trap 'kiq_kraft_release_init_lock' EXIT
+_START_LOCK_RELEASED=false
+on_start_exit() {
+    local rc=$?
+    if [ "${_START_LOCK_RELEASED:-false}" = "true" ]; then
+        return 0
+    fi
+    _START_LOCK_RELEASED=true
+    if ! kiq_kraft_release_lifecycle_lock; then
+        if [ "$rc" -eq 0 ]; then
+            exit 1
+        fi
+    fi
+}
+trap 'on_start_exit' EXIT
 
 CORE_ONLY=false
 for arg in "$@"; do
@@ -343,10 +356,16 @@ kiq_log_ok "Preflight checks passed"
 
 if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     # --------------------------------------------------------------------------
-    # Modern Dedicated KRaft Startup Sequence (WP02.5)
+    # Modern Dedicated KRaft Startup Sequence (WP02.5 + R10 shared lifecycle lock)
     # --------------------------------------------------------------------------
+    CURRENT_STAGE="5.kraft_lifecycle_lock"
+    kiq_log_info "[Stage 5] Acquiring KRaft project lifecycle lock and verifying storage identity..."
+    kraft_daemon_id=""
+    kraft_daemon_id="$(kiq_get_docker_daemon_id)" || fail_stage "$CURRENT_STAGE" "Cannot acquire KRaft lifecycle lock: Docker daemon identity unavailable"
+    _KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT="true"
+    kiq_kraft_acquire_lifecycle_lock "$kraft_daemon_id" "$COMPOSE_PROJECT_NAME" "start" || fail_stage "$CURRENT_STAGE" "Failed to acquire KRaft lifecycle lock (concurrent operation or stale lock)"
+
     CURRENT_STAGE="5.kraft_identity_storage"
-    kiq_log_info "[Stage 5] Verifying/initializing persistent KRaft Cluster ID and storage..."
     kiq_kraft_prepare_identity_and_storage || fail_stage "$CURRENT_STAGE" "KRaft persistent identity or storage safety verification failed"
     kiq_log_ok "KRaft Cluster ID verified (cluster_id=${KRAFT_CLUSTER_ID}, first_init=${KIQ_KRAFT_FIRST_INIT})"
 

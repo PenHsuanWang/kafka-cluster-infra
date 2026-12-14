@@ -36,56 +36,192 @@ kafka-3:3:broker:kraft-broker-3-data
 "
 
 _KIQ_KRAFT_INIT_LOCK_FILE=""
+_KIQ_KRAFT_LOCK_OWNED_BY_SELF="false"
+_KIQ_KRAFT_LOCK_SELF_TOKEN=""
+_KIQ_KRAFT_LOCK_PRESERVE_ON_EXIT="false"
 
-kiq_kraft_release_init_lock() {
-    if [ -n "${_KIQ_KRAFT_INIT_LOCK_FILE:-}" ] && [ -f "$_KIQ_KRAFT_INIT_LOCK_FILE" ]; then
-        rm -f "$_KIQ_KRAFT_INIT_LOCK_FILE" 2>/dev/null || true
-    fi
-    _KIQ_KRAFT_INIT_LOCK_FILE=""
-}
-
-# Acquire atomic exclusive initialization lock (O_CREAT|O_EXCL) for daemon+project (KU14, R03)
-kiq_kraft_acquire_init_lock() {
+# Acquire daemon+project-scoped exclusive KRaft lifecycle lock (O_CREAT|O_EXCL).
+# Shared across start, restart, stop, down, and purge (R10).
+# Supports verified re-entrancy ONLY when an enclosing parent lifecycle process
+# holds the exact same lock file and matching owner_token (e.g., stop-cluster.sh
+# restart -> start-cluster.sh -> kiq_kraft_prepare_identity_and_storage).
+# Never automatically removes an existing lock (safe stale-lock recovery is manual).
+kiq_kraft_acquire_lifecycle_lock() {
     local daemon_id="$1"
     local project="$2"
+    local operation="${3:-lifecycle}"
     local id_dir
     id_dir="$(kiq_kraft_identity_dir "$daemon_id")"
     if ! mkdir -p "$id_dir" 2>/dev/null; then
-        kiq_log_err "Failed to create KRaft identity directory '${id_dir}'"
+        kiq_log_err "Failed to create KRaft identity/lock directory '${id_dir}'"
         return 1
     fi
     local lock_file="${id_dir}/${project}.init.lock"
 
-    if ! python3 -c '
-import json, os, sys, time
-lock_path, proj, pid_str, daemon_id = sys.argv[1:5]
+    # Already owned by this exact shell process
+    if [ "${_KIQ_KRAFT_LOCK_OWNED_BY_SELF:-false}" = "true" ] && \
+       [ "${_KIQ_KRAFT_INIT_LOCK_FILE:-}" = "$lock_file" ] && \
+       [ -n "${_KIQ_KRAFT_LOCK_SELF_TOKEN:-}" ]; then
+        return 0
+    fi
+
+    # Verified nested re-entrancy from enclosing lifecycle parent (e.g., restart -> start)
+    if [ -n "${KIQ_KRAFT_LOCK_HELD_FILE:-}" ] && \
+       [ "$KIQ_KRAFT_LOCK_HELD_FILE" = "$lock_file" ] && \
+       [ -n "${KIQ_KRAFT_LOCK_OWNER_TOKEN:-}" ]; then
+        if python3 -c '
+import json, sys
+lock_path, exp_token, exp_daemon, exp_proj = sys.argv[1:5]
+try:
+    with open(lock_path) as f:
+        d = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+if d.get("owner_token") != exp_token:
+    sys.exit(1)
+if d.get("docker_daemon_id") != exp_daemon or d.get("project") != exp_proj:
+    sys.exit(1)
+' "$lock_file" "$KIQ_KRAFT_LOCK_OWNER_TOKEN" "$daemon_id" "$project" 2>/dev/null; then
+            _KIQ_KRAFT_INIT_LOCK_FILE="$lock_file"
+            _KIQ_KRAFT_LOCK_OWNED_BY_SELF="false"
+            return 0
+        else
+            kiq_log_err "Nested lifecycle lock token verification failed for '${lock_file}' (lock missing or owned by another operation)"
+            return 1
+        fi
+    fi
+
+    local new_token=""
+    if ! new_token="$(python3 -c '
+import json, os, secrets, sys, time
+lock_path, proj, pid_str, daemon_id, op = sys.argv[1:6]
+token = f"{pid_str}-{secrets.token_hex(12)}"
 try:
     fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
 except FileExistsError:
-    owner = "unknown"
+    owner = "unreadable"
     try:
         with open(lock_path) as f:
             owner = f.read().strip()
     except Exception:
         pass
-    print(f"Concurrent KRaft initialization lock already held ({lock_path}: {owner})", file=sys.stderr)
+    print(f"Concurrent KRaft lifecycle/initialization lock already held ({lock_path}: {owner})", file=sys.stderr)
+    print("Safe stale-lock recovery (NEVER delete a lock belonging to an active operation):", file=sys.stderr)
+    print(f"  1. Verify no active start-cluster.sh/stop-cluster.sh process owns the PID recorded in {lock_path}.", file=sys.stderr)
+    print(f"  2. Inspect persisted identity and volume meta.properties for project {proj!r}.", file=sys.stderr)
+    print(f"  3. Only after confirming the prior operation terminated, remove the stale lock manually: rm {lock_path}", file=sys.stderr)
     sys.exit(1)
 except OSError as exc:
-    print(f"Failed to acquire KRaft initialization lock ({lock_path}): {exc}", file=sys.stderr)
+    print(f"Failed to acquire KRaft lifecycle lock ({lock_path}): {exc}", file=sys.stderr)
     sys.exit(1)
-with os.fdopen(fd, "w") as f:
-    json.dump({
-        "project": proj,
-        "docker_daemon_id": daemon_id,
-        "pid": int(pid_str),
-        "acquired_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }, f)
-    f.write("\n")
-' "$lock_file" "$project" "$$" "$daemon_id"; then
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump({
+            "project": proj,
+            "docker_daemon_id": daemon_id,
+            "operation": op,
+            "pid": int(pid_str),
+            "owner_token": token,
+            "acquired_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }, f)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+except OSError as exc:
+    try:
+        os.unlink(lock_path)
+    except OSError:
+        pass
+    print(f"Failed to write KRaft lifecycle lock metadata ({lock_path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+print(token)
+' "$lock_file" "$project" "$$" "$daemon_id" "$operation")"; then
         return 1
     fi
+
     _KIQ_KRAFT_INIT_LOCK_FILE="$lock_file"
+    _KIQ_KRAFT_LOCK_OWNED_BY_SELF="true"
+    _KIQ_KRAFT_LOCK_SELF_TOKEN="$new_token"
+    _KIQ_KRAFT_LOCK_PRESERVE_ON_EXIT="false"
+    export KIQ_KRAFT_LOCK_HELD_FILE="$lock_file"
+    export KIQ_KRAFT_LOCK_OWNER_TOKEN="$new_token"
     return 0
+}
+
+# Release the KRaft lifecycle lock ONLY if owned by this exact process (R10).
+# Verifies owner_token before unlinking and propagates removal errors accurately.
+kiq_kraft_release_lifecycle_lock() {
+    if [ "${_KIQ_KRAFT_LOCK_PRESERVE_ON_EXIT:-false}" = "true" ]; then
+        return 0
+    fi
+    if [ "${_KIQ_KRAFT_LOCK_OWNED_BY_SELF:-false}" != "true" ]; then
+        return 0
+    fi
+    local lock_file="${_KIQ_KRAFT_INIT_LOCK_FILE:-}"
+    local self_token="${_KIQ_KRAFT_LOCK_SELF_TOKEN:-}"
+    if [ -z "$lock_file" ]; then
+        _KIQ_KRAFT_LOCK_OWNED_BY_SELF="false"
+        _KIQ_KRAFT_LOCK_SELF_TOKEN=""
+        return 0
+    fi
+    if [ ! -e "$lock_file" ]; then
+        kiq_log_err "KRaft lifecycle lock '${lock_file}' disappeared unexpectedly before release"
+        _KIQ_KRAFT_INIT_LOCK_FILE=""
+        _KIQ_KRAFT_LOCK_OWNED_BY_SELF="false"
+        _KIQ_KRAFT_LOCK_SELF_TOKEN=""
+        unset KIQ_KRAFT_LOCK_HELD_FILE KIQ_KRAFT_LOCK_OWNER_TOKEN 2>/dev/null || true
+        return 1
+    fi
+    if [ -n "$self_token" ]; then
+        if ! python3 -c '
+import json, sys
+lock_path, exp_token = sys.argv[1:3]
+try:
+    with open(lock_path) as f:
+        d = json.load(f)
+except Exception as exc:
+    print(f"Unable to verify lock ownership before release ({lock_path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(d, dict) or d.get("owner_token") != exp_token:
+    print(f"Refusing to remove KRaft lock ({lock_path}): owner_token mismatch (owned by another operation)", file=sys.stderr)
+    sys.exit(1)
+' "$lock_file" "$self_token"; then
+            _KIQ_KRAFT_INIT_LOCK_FILE=""
+            _KIQ_KRAFT_LOCK_OWNED_BY_SELF="false"
+            _KIQ_KRAFT_LOCK_SELF_TOKEN=""
+            unset KIQ_KRAFT_LOCK_HELD_FILE KIQ_KRAFT_LOCK_OWNER_TOKEN 2>/dev/null || true
+            return 1
+        fi
+    fi
+    if ! rm -f "$lock_file" 2>/dev/null || [ -e "$lock_file" ]; then
+        kiq_log_err "Failed to release KRaft lifecycle lock '${lock_file}' (file still exists; manual inspection required)"
+        return 1
+    fi
+    _KIQ_KRAFT_INIT_LOCK_FILE=""
+    _KIQ_KRAFT_LOCK_OWNED_BY_SELF="false"
+    _KIQ_KRAFT_LOCK_SELF_TOKEN=""
+    unset KIQ_KRAFT_LOCK_HELD_FILE KIQ_KRAFT_LOCK_OWNER_TOKEN 2>/dev/null || true
+    return 0
+}
+
+# Preserve lock on disk as recovery evidence (e.g., interrupted finalization write, R02/R10)
+kiq_kraft_preserve_lock_as_evidence() {
+    _KIQ_KRAFT_LOCK_PRESERVE_ON_EXIT="true"
+    _KIQ_KRAFT_LOCK_OWNED_BY_SELF="false"
+    _KIQ_KRAFT_INIT_LOCK_FILE=""
+    _KIQ_KRAFT_LOCK_SELF_TOKEN=""
+    unset KIQ_KRAFT_LOCK_HELD_FILE KIQ_KRAFT_LOCK_OWNER_TOKEN 2>/dev/null || true
+}
+
+# Backward-compatible aliases used by existing PR02 callers & unit tests
+kiq_kraft_acquire_init_lock() {
+    kiq_kraft_acquire_lifecycle_lock "$1" "$2" "init"
+}
+
+kiq_kraft_release_init_lock() {
+    kiq_kraft_release_lifecycle_lock
 }
 
 # Detect whether the active Docker daemon endpoint is remote (R03 multi-operator guard)
@@ -291,11 +427,85 @@ except OSError as exc:
     return 0
 }
 
-# Fail-closed verified removal of the persistent KRaft identity record (R08):
+# Read-only pre-mutation verification of the persisted KRaft identity record (R10):
+#   - Fails closed if Docker daemon identity cannot be queried.
+#   - If no identity record exists at the expected path, succeeds (nothing to validate
+#     unless --require-present is passed).
+#   - If an identity record exists (or is a symlink/directory/unreadable file), verifies
+#     readable JSON object with exact (runtime_mode=kraft, docker_daemon_id, project,
+#     repo_root, non-empty cluster_id). Any mismatch or corruption fails closed BEFORE
+#     any destructive operation executes.
+kiq_kraft_verify_identity_record_ownership() {
+    local require_present=false
+    if [ "${1:-}" = "--require-present" ]; then
+        require_present=true
+    fi
+
+    local daemon_id=""
+    if ! daemon_id="$(kiq_get_docker_daemon_id)"; then
+        kiq_log_err "Identity ownership verification failed (fail-closed): cannot query Docker daemon identity"
+        return 1
+    fi
+    local id_file
+    id_file="$(kiq_kraft_identity_file "$daemon_id" "$COMPOSE_PROJECT_NAME")"
+    if [ ! -e "$id_file" ] && [ ! -L "$id_file" ]; then
+        if [ "$require_present" = "true" ]; then
+            kiq_log_err "Identity ownership verification failed (fail-closed): missing persisted KRaft identity record '${id_file}'"
+            return 1
+        fi
+        return 0
+    fi
+    if [ ! -f "$id_file" ] || [ ! -r "$id_file" ]; then
+        kiq_log_err "Identity ownership verification failed (fail-closed): '${id_file}' is unreadable or not a regular file"
+        return 1
+    fi
+
+    if ! python3 -c '
+import json, sys
+path, exp_daemon, exp_proj, exp_root = sys.argv[1:5]
+try:
+    with open(path) as f:
+        d = json.load(f)
+except Exception as exc:
+    print(f"invalid identity record JSON ({path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(d, dict):
+    print(f"identity record is not a JSON object ({path})", file=sys.stderr)
+    sys.exit(1)
+rt_mode = d.get("runtime_mode")
+if rt_mode != "kraft":
+    print(f"identity record runtime_mode mismatch ({path}: {rt_mode})", file=sys.stderr)
+    sys.exit(1)
+if d.get("docker_daemon_id") != exp_daemon:
+    print(f"identity record docker_daemon_id mismatch ({path})", file=sys.stderr)
+    sys.exit(1)
+if d.get("project") != exp_proj:
+    print(f"identity record project mismatch ({path})", file=sys.stderr)
+    sys.exit(1)
+if d.get("repo_root") != exp_root:
+    print(f"identity record repo_root mismatch ({path})", file=sys.stderr)
+    sys.exit(1)
+if "cluster_id" in d:
+    cid = d.get("cluster_id")
+    if not isinstance(cid, str) or not cid.strip():
+        print(f"identity record has invalid cluster_id ({path})", file=sys.stderr)
+        sys.exit(1)
+' "$id_file" "$daemon_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT"; then
+        kiq_log_err "Identity ownership verification refused (fail-closed): '${id_file}' does not match active (kraft, daemon=${daemon_id}, project=${COMPOSE_PROJECT_NAME}, checkout=${KIQ_REPO_ROOT})"
+        return 1
+    fi
+    return 0
+}
+
+# Fail-closed verified removal of the persistent KRaft identity record (R08, R10):
 #   - Fails closed if Docker daemon ID cannot be queried.
 #   - Verifies the record belongs to exact (kraft, daemon_id, project, repo_root) before deleting.
 #   - Propagates rm failure and confirms file is actually absent after removal.
 kiq_kraft_remove_identity_record() {
+    if ! kiq_kraft_verify_identity_record_ownership; then
+        kiq_log_err "Identity cleanup refused (fail-closed): pre-delete ownership verification failed"
+        return 1
+    fi
     local daemon_id=""
     if ! daemon_id="$(kiq_get_docker_daemon_id)"; then
         kiq_log_err "Identity cleanup failed (fail-closed): cannot query Docker daemon identity"
@@ -305,36 +515,6 @@ kiq_kraft_remove_identity_record() {
     id_file="$(kiq_kraft_identity_file "$daemon_id" "$COMPOSE_PROJECT_NAME")"
     if [ ! -e "$id_file" ]; then
         return 0
-    fi
-
-    # Verify record ownership before deleting (never delete an unrelated identity record)
-    if ! python3 -c '
-import json, sys
-path, exp_daemon, exp_proj, exp_root = sys.argv[1:5]
-try:
-    with open(path) as f:
-        d = json.load(f)
-except Exception as exc:
-    print(f"invalid identity record JSON during cleanup ({path}): {exc}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(d, dict):
-    print(f"identity record is not a JSON object ({path})", file=sys.stderr)
-    sys.exit(1)
-if d.get("runtime_mode") != "kraft":
-    print(f"refusing to delete non-kraft identity record ({path})", file=sys.stderr)
-    sys.exit(1)
-if d.get("docker_daemon_id") != exp_daemon:
-    print(f"refusing to delete identity record for different daemon ({path})", file=sys.stderr)
-    sys.exit(1)
-if d.get("project") != exp_proj:
-    print(f"refusing to delete identity record for different project ({path})", file=sys.stderr)
-    sys.exit(1)
-if d.get("repo_root") != exp_root:
-    print(f"refusing to delete identity record for different checkout ({path})", file=sys.stderr)
-    sys.exit(1)
-' "$id_file" "$daemon_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT"; then
-        kiq_log_err "Identity cleanup refused (fail-closed): ownership verification failed for '${id_file}'"
-        return 1
     fi
 
     if ! rm -f "$id_file" 2>/dev/null || [ -e "$id_file" ]; then
@@ -379,8 +559,14 @@ kiq_kraft_prepare_identity_and_storage() {
     _KIQ_KRAFT_STORAGE_VERIFIED="false"
     export KIQ_KRAFT_IDENTITY_FILE KIQ_KRAFT_DAEMON_ID KIQ_KRAFT_ALLOW_INITIAL_FORMAT _KIQ_KRAFT_STORAGE_VERIFIED
 
-    # Acquire atomic lock BEFORE inspecting volumes/identity to close the TOCTOU gap (R03)
-    if ! kiq_kraft_acquire_init_lock "$daemon_id" "$COMPOSE_PROJECT_NAME"; then
+    # Acquire atomic lock BEFORE inspecting volumes/identity to close the TOCTOU gap (R03, R10).
+    # Track whether THIS function acquired the lock vs re-entered an enclosing lifecycle lock.
+    local lock_acquired_here=false
+    if [ "${_KIQ_KRAFT_LOCK_OWNED_BY_SELF:-false}" != "true" ] && \
+       [ "${KIQ_KRAFT_LOCK_HELD_FILE:-}" != "$(kiq_kraft_identity_dir "$daemon_id")/${COMPOSE_PROJECT_NAME}.init.lock" ]; then
+        lock_acquired_here=true
+    fi
+    if ! kiq_kraft_acquire_lifecycle_lock "$daemon_id" "$COMPOSE_PROJECT_NAME" "init"; then
         return 1
     fi
 
@@ -550,8 +736,13 @@ print(f"{cid}|{init}")
             return 1
         fi
 
-        # Already initialized and verified: release init lock and disable initial auto-format
-        kiq_kraft_release_init_lock
+        # Already initialized and verified: release lock ONLY if acquired inside this helper
+        # (preserve enclosing start/restart lifecycle lock until the outer lifecycle script exits, R10)
+        if [ "$lock_acquired_here" = "true" ]; then
+            if ! kiq_kraft_release_lifecycle_lock; then
+                return 1
+            fi
+        fi
         KRAFT_CLUSTER_ID="$rec_cid"
         KIQ_KRAFT_FIRST_INIT="false"
         KIQ_KRAFT_ALLOW_INITIAL_FORMAT="false"
@@ -656,15 +847,21 @@ kiq_kraft_confirm_initialized() {
         fi
     done
 
-    # Explicitly check & propagate final identity-record persistence failure (R02)
-    # Preserve lock file & evidence on disk (clear variable so EXIT trap does not remove it)
+    # Explicitly check & propagate final identity-record persistence failure (R02, R10)
+    # Preserve lock file & evidence on disk so EXIT traps do NOT delete the recovery lock!
     if ! kiq_kraft_write_identity_record "$KIQ_KRAFT_IDENTITY_FILE" "$KIQ_KRAFT_DAEMON_ID" "$KRAFT_CLUSTER_ID" "true"; then
-        _KIQ_KRAFT_INIT_LOCK_FILE=""
+        kiq_kraft_preserve_lock_as_evidence
         kiq_log_err "Failed to finalize persisted KRaft identity record '${KIQ_KRAFT_IDENTITY_FILE}' (initialized=true write failed; initialization lock and evidence preserved)"
         return 1
     fi
 
-    kiq_kraft_release_init_lock
+    # Release lock only if not held by an enclosing parent lifecycle script (e.g., start-cluster.sh
+    # releases at exit; direct unit-test callers of prepare+confirm release here)
+    if [ "${_KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT:-false}" != "true" ]; then
+        if ! kiq_kraft_release_lifecycle_lock; then
+            return 1
+        fi
+    fi
     KIQ_KRAFT_FIRST_INIT="false"
     KIQ_KRAFT_ALLOW_INITIAL_FORMAT="false"
     export KIQ_KRAFT_FIRST_INIT KIQ_KRAFT_ALLOW_INITIAL_FORMAT
