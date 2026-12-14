@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# KIQ-PR01 Resource, Configuration & Storage Preflight Check
+# KIQ-PR01 Resource, Configuration & Storage Preflight Check (Hardened — R08)
 #
 # Severity levels:
 #   PASS    - Check verified and satisfied
 #   WARNING - Startup may proceed with documented risk
 #   UNKNOWN - Authoritative data could not be determined (never fabricated)
 #   FATAL   - Startup MUST NOT proceed (fail-closed)
+#
+# Accuracy guarantees (R08):
+#   - Distinguishes local_linux, docker_desktop, wsl2, and remote_daemon contexts
+#   - Never uses client filesystem df or client socket.bind() as remote daemon proof
+#   - Detects overlapping IPv4 CIDR ranges (not only identical CIDR strings)
+#   - Never converts Docker network/port inspection command failures into "no conflict"
 #
 # Exit codes:
 #   0 - No FATAL findings (startup allowed)
@@ -28,8 +34,9 @@ for arg in "$@"; do
             cat <<'EOF'
 Usage: scripts/preflight.sh [--json]
 
-Runs configuration, Docker daemon, Compose, architecture, memory, Docker storage,
-image availability, host port ownership, and network subnet preflight checks.
+Runs configuration, Docker daemon, Compose, topology, architecture, memory,
+authoritative Docker storage, image availability, host port ownership, and
+overlapping CIDR network subnet preflight checks.
 
 Environment overrides:
   PROFILE=local-dev|integration|performance|legacy-8g
@@ -47,18 +54,17 @@ EOF
     esac
 done
 
-# Accumulate check results as tab-delimited lines (Bash 3.2 safe, no associative arrays)
 CHECKS_LOG=""
 PASS_COUNT=0
 WARN_COUNT=0
 UNKNOWN_COUNT=0
 FATAL_COUNT=0
+DAEMON_TOPOLOGY="unknown"
 
 record_check() {
     local id="$1"
     local status="$2"
     local detail="$3"
-    # Sanitize tabs/newlines in detail
     detail="$(printf "%s" "$detail" | tr '\t\r\n' '   ')"
     CHECKS_LOG="${CHECKS_LOG}${id}"$'\t'"${status}"$'\t'"${detail}"$'\n'
 
@@ -94,12 +100,9 @@ emit_report_and_exit() {
     fi
 
     if [ "$OUTPUT_JSON" = "true" ]; then
-        python3 - "$verdict" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$FATAL_COUNT" \
-            "${COMPOSE_PROJECT_NAME:-}" "${RESOURCE_PROFILE:-}" "${KAFKA_VERSION:-}" "$CHECKS_LOG" <<'PYEOF'
-import json
-import sys
-
-verdict, p, w, u, f, project, profile, version, raw = sys.argv[1:10]
+        python3 -c '
+import json, sys
+verdict, p, w, u, f, project, profile, version, topo, raw = sys.argv[1:11]
 checks = []
 for line in raw.splitlines():
     if not line.strip():
@@ -113,6 +116,7 @@ print(json.dumps({
     "project": project,
     "profile": profile,
     "kafka_version": version,
+    "daemon_topology": topo,
     "summary": {
         "pass": int(p),
         "warning": int(w),
@@ -121,10 +125,11 @@ print(json.dumps({
     },
     "checks": checks,
 }, indent=2))
-PYEOF
+' "$verdict" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$FATAL_COUNT" \
+  "${COMPOSE_PROJECT_NAME:-}" "${RESOURCE_PROFILE:-}" "${KAFKA_VERSION:-}" "$DAEMON_TOPOLOGY" "$CHECKS_LOG"
     else
-        printf "\nPreflight Summary: verdict=%s (pass=%d, warning=%d, unknown=%d, fatal=%d)\n" \
-            "$verdict" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$FATAL_COUNT"
+        printf "\nPreflight Summary: verdict=%s (topology=%s, pass=%d, warning=%d, unknown=%d, fatal=%d)\n" \
+            "$verdict" "$DAEMON_TOPOLOGY" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$FATAL_COUNT"
     fi
     exit "$exit_code"
 }
@@ -134,12 +139,10 @@ if [ "$OUTPUT_JSON" = "false" ]; then
 fi
 
 # 1. Load & validate configuration contract
-cfg_err=""
 if ! cfg_err="$(kiq_load_runtime_config 2>&1)"; then
     record_check "config_load" "FATAL" "Failed to load runtime configuration: ${cfg_err}"
     emit_report_and_exit
 fi
-# Load again in current shell (previous call ran in subshell for error capture)
 kiq_load_runtime_config >/dev/null 2>&1
 
 if ! val_err="$(kiq_validate_config 2>&1)"; then
@@ -149,7 +152,7 @@ else
     record_check "config_contract" "PASS" "Project=${COMPOSE_PROJECT_NAME}, Profile=${RESOURCE_PROFILE}, Kafka=${KAFKA_VERSION}, Heap=${KAFKA_HEAP_SIZE}, MemLimit=${KAFKA_MEMORY_LIMIT}"
 fi
 
-# 2. Docker CLI & Daemon connectivity
+# 2. Docker CLI & Daemon connectivity + daemon topology classification (R08)
 if ! command -v "$KIQ_DOCKER_BIN" >/dev/null 2>&1; then
     record_check "docker_cli" "FATAL" "Docker CLI '${KIQ_DOCKER_BIN}' not found in PATH"
     emit_report_and_exit
@@ -163,8 +166,43 @@ if ! DOCKER_INFO_RAW="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
 fi
 
 IFS='|' read -r D_OSTYPE D_ARCH D_NCPU D_MEM_BYTES D_ROOT_DIR D_DRIVER D_OS <<< "$DOCKER_INFO_RAW"
-ACTIVE_CONTEXT="${DOCKER_CONTEXT:-$(kiq_docker context show 2>/dev/null || echo 'unknown')}"
-record_check "docker_daemon" "PASS" "Connected (context=${ACTIVE_CONTEXT}, os=${D_OS}, arch=${D_ARCH}, cpus=${D_NCPU}, driver=${D_DRIVER})"
+ACTIVE_CONTEXT="${DOCKER_CONTEXT:-$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context show 2>/dev/null || echo 'unknown')}"
+DOCKER_ENDPOINT="${DOCKER_HOST:-}"
+if [ -z "$DOCKER_ENDPOINT" ] && [ -n "$ACTIVE_CONTEXT" ] && [ "$ACTIVE_CONTEXT" != "unknown" ]; then
+    DOCKER_ENDPOINT="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context inspect "$ACTIVE_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+fi
+
+HOST_OS="$(uname -s 2>/dev/null || echo 'Unknown')"
+case "${DOCKER_ENDPOINT:-}" in
+    ssh://*|tcp://*|http://*|https://*|tls://*)
+        DAEMON_TOPOLOGY="remote_daemon"
+        ;;
+    *)
+        case "${D_OS:-} ${ACTIVE_CONTEXT:-}" in
+            *"Docker Desktop"*|*"desktop-linux"*|*"colima"*|*"orbstack"*|*"lima"*)
+                DAEMON_TOPOLOGY="docker_desktop"
+                ;;
+            *"WSL"*|*"wsl"*|*"microsoft"*|*"Microsoft"*)
+                DAEMON_TOPOLOGY="wsl2"
+                ;;
+            *)
+                if [ "$HOST_OS" = "Linux" ] && [[ "${DOCKER_ENDPOINT:-unix:///var/run/docker.sock}" == unix://* ]]; then
+                    if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+                        DAEMON_TOPOLOGY="wsl2"
+                    else
+                        DAEMON_TOPOLOGY="local_linux"
+                    fi
+                elif [ "$HOST_OS" = "Darwin" ]; then
+                    DAEMON_TOPOLOGY="docker_desktop"
+                else
+                    DAEMON_TOPOLOGY="remote_daemon"
+                fi
+                ;;
+        esac
+        ;;
+esac
+
+record_check "docker_daemon" "PASS" "Connected (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, endpoint=${DOCKER_ENDPOINT:-local-default}, os=${D_OS}, arch=${D_ARCH}, cpus=${D_NCPU}, driver=${D_DRIVER})"
 
 # 3. Compose CLI availability
 if compose_err="$(kiq_detect_compose_cmd 2>&1)"; then
@@ -254,36 +292,28 @@ else
     record_check "required_images" "PASS" "All 4 pinned required images are cached locally"
 fi
 
-# 9. Docker storage location and available capacity (never fabricate from client repo df)
-HOST_OS="$(uname -s 2>/dev/null || echo 'Unknown')"
+# 9. Authoritative Docker storage check (R08 — never substitute client df for remote/VM daemons)
 STORAGE_MEASURED=false
 STORAGE_AVAIL_KB=""
 STORAGE_SOURCE=""
 
-# Inspect existing project volumes if any
-EXISTING_VOLS="$(kiq_list_owned_volumes 2>/dev/null || true)"
-EXISTING_VOL_COUNT=0
-if [ -n "$EXISTING_VOLS" ]; then
+EXISTING_VOL_COUNT="unknown"
+if EXISTING_VOLS="$(kiq_list_owned_volumes standard 2>/dev/null)"; then
     EXISTING_VOL_COUNT="$(printf "%s\n" "$EXISTING_VOLS" | awk 'NF{c++} END{print c+0}')"
 fi
 
-# Case A: Native local Linux host with direct access to DockerRootDir
-IS_DESKTOP_OR_WSL=false
-case "${D_OS:-} ${ACTIVE_CONTEXT:-}" in
-    *"Docker Desktop"*|*"desktop"*|*"WSL"*|*"wsl"*) IS_DESKTOP_OR_WSL=true ;;
-esac
-
-if [ "$HOST_OS" = "Linux" ] && [ "$IS_DESKTOP_OR_WSL" = "false" ] && [ -n "${D_ROOT_DIR:-}" ] && [ -d "$D_ROOT_DIR" ]; then
+# Case A: ONLY for genuine local_linux daemon, host df on DockerRootDir is authoritative
+if [ "$DAEMON_TOPOLOGY" = "local_linux" ] && [ -n "${D_ROOT_DIR:-}" ] && [ -d "$D_ROOT_DIR" ]; then
     if df_line="$(df -Pk "$D_ROOT_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"; then
         if [[ "$df_line" =~ ^[0-9]+$ ]]; then
             STORAGE_AVAIL_KB="$df_line"
             STORAGE_MEASURED=true
-            STORAGE_SOURCE="host DockerRootDir (${D_ROOT_DIR})"
+            STORAGE_SOURCE="local Linux DockerRootDir (${D_ROOT_DIR})"
         fi
     fi
 fi
 
-# Case B: Docker Desktop / WSL2 / remote daemon — probe actual daemon volume filesystem via cached Kafka image
+# Case B: docker_desktop / wsl2 / remote_daemon (or unreadable local RootDir) — daemon-side probe via cached Kafka image
 if [ "$STORAGE_MEASURED" = "false" ] && [ "${PREFLIGHT_DISABLE_STORAGE_PROBE:-false}" != "true" ]; then
     if kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" image inspect "confluentinc/cp-kafka:${KAFKA_VERSION}" >/dev/null 2>&1; then
         if df_line="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
@@ -291,7 +321,7 @@ if [ "$STORAGE_MEASURED" = "false" ] && [ "${PREFLIGHT_DISABLE_STORAGE_PROBE:-fa
             if [[ "$df_line" =~ ^[0-9]+$ ]]; then
                 STORAGE_AVAIL_KB="$df_line"
                 STORAGE_MEASURED=true
-                STORAGE_SOURCE="Docker daemon volume filesystem (${D_OS}, RootDir=${D_ROOT_DIR})"
+                STORAGE_SOURCE="Docker daemon volume filesystem (topology=${DAEMON_TOPOLOGY}, os=${D_OS}, RootDir=${D_ROOT_DIR})"
             fi
         fi
     fi
@@ -308,18 +338,29 @@ if [ "$STORAGE_MEASURED" = "true" ]; then
         record_check "docker_storage" "PASS" "Docker storage on ${STORAGE_SOURCE}: ${avail_gb} GiB available (existing owned volumes: ${EXISTING_VOL_COUNT})"
     fi
 else
-    record_check "docker_storage" "UNKNOWN" "Authoritative Docker daemon volume storage capacity could not be verified for context='${ACTIVE_CONTEXT}' (RootDir=${D_ROOT_DIR}, host OS=${HOST_OS}); refusing to substitute client repository filesystem capacity"
+    record_check "docker_storage" "UNKNOWN" "Authoritative Docker daemon volume storage could not be verified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, RootDir=${D_ROOT_DIR}); refusing to substitute client filesystem capacity"
 fi
 
-# 10. Host port availability & project ownership check
-# Collect ports already published by THIS project (allowed for idempotent start/restart)
-PROJECT_PORTS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
-    ps --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '{{.Ports}}' 2>/dev/null || true)"
-ALL_DOCKER_PORTS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
-    ps --format '{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Ports}}' 2>/dev/null || true)"
+# 10. Host port availability & project ownership check (fail-closed on docker ps failure; no client socket bind for remote daemons) (R08)
+PROJECT_PORTS=""
+ALL_DOCKER_PORTS=""
+PORT_QUERY_FAILED=false
 
-PORT_CONFLICTS=""
-CHECK_PORT_SPECS="
+if ! PROJECT_PORTS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
+    ps --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '{{.Ports}}' 2>&1)"; then
+    PORT_QUERY_FAILED=true
+fi
+if [ "$PORT_QUERY_FAILED" = "false" ] && ! ALL_DOCKER_PORTS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
+    ps --format '{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Ports}}' 2>&1)"; then
+    PORT_QUERY_FAILED=true
+fi
+
+if [ "$PORT_QUERY_FAILED" = "true" ]; then
+    record_check "host_ports" "FATAL" "Failed to query running Docker containers for port conflict detection (fail-closed)"
+else
+    PORT_CONFLICTS=""
+    REMOTE_HOST_PORT_UNVERIFIED=false
+    CHECK_PORT_SPECS="
 EXTERNAL_KAFKA_1_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_1_PORT}
 EXTERNAL_KAFKA_2_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_2_PORT}
 EXTERNAL_KAFKA_3_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_3_PORT}
@@ -333,67 +374,109 @@ KAFKA_UI_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_UI_HOST_PORT}
 JMX_EXPORTER_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${JMX_EXPORTER_HOST_PORT}
 "
 
-for spec in $CHECK_PORT_SPECS; do
-    IFS=':' read -r p_name p_bind p_port <<< "$spec"
-    # Skip if already owned by THIS Compose project
-    if printf "%s\n" "$PROJECT_PORTS" | grep -Eq ":${p_port}->"; then
-        continue
-    fi
-    # Check if owned by another Docker container
-    other_owner="$(printf "%s\n" "$ALL_DOCKER_PORTS" | awk -F'|' -v proj="$COMPOSE_PROJECT_NAME" -v port=":${p_port}->" '$1 != proj && index($3, port) > 0 {print $2 " (project=" ($1==""?"none":$1) ")"; exit}')"
-    if [ -n "$other_owner" ]; then
-        PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(${p_port} used by container ${other_owner})"
-        continue
-    fi
-    # Check non-Docker host listeners via python3 bind test on local host (only when using local context)
-    if command -v python3 >/dev/null 2>&1 && [ "${PREFLIGHT_SKIP_HOST_PORT_BIND_TEST:-false}" != "true" ]; then
-        if ! python3 - "$p_bind" "$p_port" <<'PYEOF'
-import socket, sys
+    for spec in $CHECK_PORT_SPECS; do
+        IFS=':' read -r p_name p_bind p_port <<< "$spec"
+        # Skip if already owned by THIS Compose project
+        if printf "%s\n" "$PROJECT_PORTS" | grep -Eq ":${p_port}->"; then
+            continue
+        fi
+        # Check if owned by another Docker container (authoritative on both local and remote daemons)
+        other_owner="$(printf "%s\n" "$ALL_DOCKER_PORTS" | awk -F'|' -v proj="$COMPOSE_PROJECT_NAME" -v port=":${p_port}->" '$1 != proj && index($3, port) > 0 {print $2 " (project=" ($1==""?"none":$1) ")"; exit}')"
+        if [ -n "$other_owner" ]; then
+            PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(${p_port} used by container ${other_owner})"
+            continue
+        fi
+        # Local socket bind test ONLY for local daemons (NEVER for remote_daemon!)
+        if [ "$DAEMON_TOPOLOGY" = "remote_daemon" ]; then
+            REMOTE_HOST_PORT_UNVERIFIED=true
+        elif command -v python3 >/dev/null 2>&1 && [ "${PREFLIGHT_SKIP_HOST_PORT_BIND_TEST:-false}" != "true" ]; then
+            bind_rc=0
+            python3 -c '
+import errno, socket, sys
 bind_addr = sys.argv[1]
 port = int(sys.argv[2])
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
     s.bind((bind_addr, port))
-except OSError:
+except OSError as exc:
+    if exc.errno == errno.EADDRNOTAVAIL:
+        sys.exit(2)
     sys.exit(1)
 finally:
     s.close()
-PYEOF
-        then
-            PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(${p_bind}:${p_port} already in use on host)"
+' "$p_bind" "$p_port" || bind_rc=$?
+            if [ "$bind_rc" -eq 1 ]; then
+                PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(${p_bind}:${p_port} already in use on host)"
+            elif [ "$bind_rc" -eq 2 ]; then
+                PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(bind address ${p_bind} not available on local host)"
+            fi
         fi
-    fi
-done
+    done
 
-if [ -n "$PORT_CONFLICTS" ]; then
-    record_check "host_ports" "FATAL" "Port conflict(s) detected:${PORT_CONFLICTS}"
-else
-    record_check "host_ports" "PASS" "All 11 configured host ports are available or owned by project '${COMPOSE_PROJECT_NAME}'"
+    if [ -n "$PORT_CONFLICTS" ]; then
+        record_check "host_ports" "FATAL" "Port conflict(s) detected:${PORT_CONFLICTS}"
+    elif [ "$REMOTE_HOST_PORT_UNVERIFIED" = "true" ]; then
+        record_check "host_ports" "UNKNOWN" "No Docker container port conflicts on remote daemon; non-Docker processes on remote host cannot be verified via client-side socket bind"
+    else
+        record_check "host_ports" "PASS" "All 11 configured host ports are available or owned by project '${COMPOSE_PROJECT_NAME}'"
+    fi
 fi
 
-# 11. Docker network subnet conflict check
+# 11. Docker network overlapping CIDR conflict check (fail-closed on network ls/inspect failure) (R08)
 NET_NAME="$(kiq_project_network_name)"
-NET_CONFLICT=""
-NET_IDS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network ls --format '{{.Name}}' 2>/dev/null || true)"
-while IFS= read -r existing_net; do
-    [ -z "$existing_net" ] && continue
-    existing_subnet="$(kiq_docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$existing_net" 2>/dev/null || true)"
-    [ -z "$existing_subnet" ] && continue
-    if [ "$existing_net" = "$NET_NAME" ]; then
-        if [ "$existing_subnet" != "$SUBNET" ]; then
-            NET_CONFLICT="Existing project network '${NET_NAME}' uses subnet ${existing_subnet}, conflicting with configured SUBNET=${SUBNET}"
+NET_INSPECT_FAILED=false
+NET_SUBNET_ROWS=""
+
+if ! NET_IDS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network ls --format '{{.Name}}' 2>&1)"; then
+    NET_INSPECT_FAILED=true
+    NET_ERR_DETAIL="docker network ls failed: $(printf "%s" "$NET_IDS" | head -n 1)"
+else
+    while IFS= read -r existing_net; do
+        [ -z "$existing_net" ] && continue
+        existing_subnets=""
+        if ! existing_subnets="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network inspect \
+            -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "$existing_net" 2>&1)"; then
+            NET_INSPECT_FAILED=true
+            NET_ERR_DETAIL="docker network inspect failed for '${existing_net}': $(printf "%s" "$existing_subnets" | head -n 1)"
             break
         fi
-    elif [ "$existing_subnet" = "$SUBNET" ]; then
-        NET_CONFLICT="Configured SUBNET=${SUBNET} conflicts with existing unrelated Docker network '${existing_net}'"
-        break
-    fi
-done <<< "$NET_IDS"
+        local_sn=""
+        for local_sn in $existing_subnets; do
+            [ -z "$local_sn" ] && continue
+            NET_SUBNET_ROWS="${NET_SUBNET_ROWS}${existing_net}|${local_sn}"$'\n'
+        done
+    done <<< "$NET_IDS"
+fi
 
-if [ -n "$NET_CONFLICT" ]; then
-    record_check "docker_network" "FATAL" "${NET_CONFLICT}"
+if [ "$NET_INSPECT_FAILED" = "true" ]; then
+    record_check "docker_network" "FATAL" "Failed to inspect Docker networks (fail-closed): ${NET_ERR_DETAIL}"
 else
-    record_check "docker_network" "PASS" "Network '${NET_NAME}' (subnet ${SUBNET}) has no conflicts"
+    net_conflict_msg=""
+    if net_conflict_msg="$(python3 -c '
+import ipaddress, sys
+target_net = sys.argv[1]
+target_cidr = ipaddress.ip_network(sys.argv[2], strict=False)
+rows = sys.argv[3]
+for line in rows.splitlines():
+    if not line.strip() or "|" not in line:
+        continue
+    name, sn = line.split("|", 1)
+    try:
+        existing_cidr = ipaddress.ip_network(sn.strip(), strict=False)
+    except ValueError:
+        continue
+    if name == target_net:
+        if existing_cidr != target_cidr:
+            print(f"Existing project network {target_net} uses subnet {existing_cidr}, conflicting with configured SUBNET={target_cidr}")
+            sys.exit(1)
+    elif target_cidr.version == existing_cidr.version and target_cidr.overlaps(existing_cidr):
+        print(f"Configured SUBNET={target_cidr} overlaps existing unrelated Docker network {name} ({existing_cidr})")
+        sys.exit(1)
+' "$NET_NAME" "$SUBNET" "$NET_SUBNET_ROWS" 2>&1)"; then
+        record_check "docker_network" "PASS" "Network '${NET_NAME}' (subnet ${SUBNET}) has no overlapping CIDR conflicts"
+    else
+        record_check "docker_network" "FATAL" "${net_conflict_msg}"
+    fi
 fi
 
 # 12. Security boundary warning for non-loopback PLAINTEXT bindings

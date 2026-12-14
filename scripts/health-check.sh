@@ -318,6 +318,7 @@ BROKERS_REACHABLE=0
 ACTIVE_BROKER=""
 ACTIVE_PORT=""
 CLUSTER_ID_CONFLICT=false
+REFERENCE_VISIBLE_IDS=""
 
 for i in 1 2 3; do
     svc="kafka-${i}"
@@ -340,12 +341,42 @@ for i in 1 2 3; do
         continue
     fi
 
-    # Extract registered broker IDs visible in metadata (e.g. "(id: 1 rack: rack-1)")
-    visible_ids="$(printf "%s\n" "$api_out" | awk 'match($0, /\(id: ([0-9]+)/) { s=substr($0, RSTART+5, RLENGTH-5); print s }' | sort -nu | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
-    if [ -z "$visible_ids" ]; then
-        BROKER_ROWS="${BROKER_ROWS}${svc}"$'\t'"${i}"$'\t'"false"$'\t'""$'\t'""$'\t'"no broker metadata returned"$'\n'
-        info_print "  ${KIQ_RED}✗ ${svc} (id=${i}): no broker metadata parsed${KIQ_NC}"
+    # Strictly parse broker metadata & reject error records / malformed output (R09)
+    parsed_res=""
+    if ! parsed_res="$(python3 -c '
+import re, sys
+expected_self = int(sys.argv[1])
+text = sys.argv[2]
+error_re = re.compile(r"\b(ERROR|Exception|Timed out|Disconnect|WARN\s+\[AdminClient|Error while executing)\b")
+broker_re = re.compile(r"^\s*([^\s]+:[0-9]+)\s+\(id:\s*([0-9]+)\s+rack:\s*([^)]*)\)\s*->\s*\(")
+ids = set()
+for line in text.splitlines():
+    if error_re.search(line):
+        print(f"error record in api-versions output: {line.strip()}", file=sys.stderr)
+        sys.exit(1)
+    m = broker_re.match(line)
+    if m:
+        ids.add(int(m.group(2)))
+if not ids:
+    print("no valid broker api-versions entries parsed", file=sys.stderr)
+    sys.exit(1)
+if expected_self not in ids:
+    print(f"broker {expected_self} missing from its own metadata response (saw {sorted(ids)})", file=sys.stderr)
+    sys.exit(1)
+print(" ".join(str(x) for x in sorted(ids)))
+' "$i" "$api_out" 2>&1)"; then
+        BROKER_ROWS="${BROKER_ROWS}${svc}"$'\t'"${i}"$'\t'"false"$'\t'""$'\t'""$'\t'"malformed metadata: ${parsed_res}"$'\n'
+        info_print "  ${KIQ_RED}✗ ${svc} (id=${i}): invalid metadata (${parsed_res})${KIQ_NC}"
+        set_severity "UNKNOWN" "${svc} returned malformed/error api-versions metadata: ${parsed_res}"
         continue
+    fi
+    visible_ids="$parsed_res"
+
+    # Cross-broker metadata consistency check (R09)
+    if [ -z "$REFERENCE_VISIBLE_IDS" ]; then
+        REFERENCE_VISIBLE_IDS="$visible_ids"
+    elif [ "$REFERENCE_VISIBLE_IDS" != "$visible_ids" ]; then
+        set_severity "DEGRADED" "Inconsistent broker metadata view across brokers: ${svc} sees [${visible_ids}] vs reference [${REFERENCE_VISIBLE_IDS}]"
     fi
 
     # Query cluster ID via native Kafka 7.5.0 kafka-cluster command
@@ -353,11 +384,15 @@ for i in 1 2 3; do
     broker_cid=""
     if cid_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$svc" \
         kafka-cluster cluster-id --bootstrap-server "localhost:${port}" 2>&1)"; then
-        broker_cid="$(printf "%s\n" "$cid_out" | awk -F'Cluster ID: ' '/Cluster ID:/ {gsub(/\r/, "", $2); print $2; exit}')"
+        if printf "%s\n" "$cid_out" | grep -Eq '\b(ERROR|Exception|Timed out|Error while executing)\b'; then
+            broker_cid=""
+        else
+            broker_cid="$(printf "%s\n" "$cid_out" | awk -F'Cluster ID: ' '/^Cluster ID:/ {gsub(/\r/, "", $2); print $2; exit}')"
+        fi
     fi
 
     if [ -z "$broker_cid" ]; then
-        set_severity "UNKNOWN" "Failed to retrieve Cluster ID from ${svc}"
+        set_severity "UNKNOWN" "Failed to retrieve valid Cluster ID from ${svc}"
     elif [ -z "$CLUSTER_ID" ]; then
         CLUSTER_ID="$broker_cid"
     elif [ "$CLUSTER_ID" != "$broker_cid" ]; then
@@ -405,10 +440,15 @@ else
     BOOTSTRAP_INTERNAL="${ACTIVE_BROKER}:${ACTIVE_PORT}"
     part_err=0
 
+    # Helper to detect error records hidden inside rc=0 Kafka CLI output (R09)
+    output_has_kafka_error() {
+        printf "%s\n" "$1" | grep -Eq '\b(ERROR|Exception|Error while executing|Timed out waiting|Broker may not be available)\b'
+    }
+
     # 1. Topic list
     topics_out=""
     if topics_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-topics --list --bootstrap-server "$BOOTSTRAP_INTERNAL" 2>&1)"; then
+        kafka-topics --list --bootstrap-server "$BOOTSTRAP_INTERNAL" 2>&1)" && ! output_has_kafka_error "$topics_out"; then
         TOPIC_COUNT="$(printf "%s\n" "$topics_out" | awk 'NF{c++} END{print c+0}')"
     else
         part_err=1
@@ -418,7 +458,7 @@ else
     # 2. Under-replicated partitions
     urp_out=""
     if urp_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --under-replicated-partitions 2>&1)"; then
+        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --under-replicated-partitions 2>&1)" && ! output_has_kafka_error "$urp_out"; then
         URP_COUNT="$(printf "%s\n" "$urp_out" | awk '/Partition:/{c++} END{print c+0}')"
     else
         part_err=1
@@ -428,7 +468,7 @@ else
     # 3. Unavailable (offline / leaderless) partitions
     offline_out=""
     if offline_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --unavailable-partitions 2>&1)"; then
+        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --unavailable-partitions 2>&1)" && ! output_has_kafka_error "$offline_out"; then
         OFFLINE_COUNT="$(printf "%s\n" "$offline_out" | awk '/Partition:/{c++} END{print c+0}')"
     else
         part_err=1
@@ -438,7 +478,7 @@ else
     # 4. Under-min-ISR partitions
     under_isr_out=""
     if under_isr_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --under-min-isr-partitions 2>&1)"; then
+        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --under-min-isr-partitions 2>&1)" && ! output_has_kafka_error "$under_isr_out"; then
         UNDER_MIN_ISR_COUNT="$(printf "%s\n" "$under_isr_out" | awk '/Partition:/{c++} END{print c+0}')"
     else
         part_err=1
