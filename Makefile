@@ -1,4 +1,4 @@
-.PHONY: help preflight start stop restart down purge clean status health readiness \
+.PHONY: help preflight start stop restart restart-core down purge clean status health readiness \
         quorum topics test logs logs-kafka logs-zk logs-controllers ui \
         shell-kafka shell-zk shell-controller pull validate \
         test-static test-unit test-config test-local test-integration \
@@ -9,6 +9,7 @@
 #   PROFILE=local-dev|integration|performance|legacy-8g
 #   ENV_FILE=/path/to/custom.env
 #   COMPOSE_PROJECT_NAME=<project-name>
+#   CORE_ONLY=true|false                   (optional for make restart; or use make restart-core)
 #   CONFIRM_PROJECT=<exact-project-name>   (required for purge/clean)
 
 help: ## Show this help message and override options
@@ -26,8 +27,15 @@ start: ## Start or reconcile the Kafka cluster with preflight, health, and readi
 stop: ## Stop project containers gracefully while preserving containers and data volumes
 	@./scripts/stop-cluster.sh stop
 
-restart: ## Safely restart project containers (verifies KRaft storage identity; never deletes volumes)
-	@./scripts/stop-cluster.sh restart
+restart: ## Safely restart project containers (full deployment by default; pass CORE_ONLY=true or use restart-core for core-only)
+	@if [ "$${CORE_ONLY:-false}" = "true" ]; then \
+		./scripts/stop-cluster.sh restart --core-only; \
+	else \
+		./scripts/stop-cluster.sh restart; \
+	fi
+
+restart-core: ## Safely restart required core services only (does not require or start Kafka UI / JMX Exporter)
+	@./scripts/stop-cluster.sh restart --core-only
 
 down: ## Remove project containers and network while preserving persistent data volumes
 	@./scripts/stop-cluster.sh down
@@ -99,7 +107,7 @@ validate: ## Validate configuration contract and effective Compose rendering for
 test-static: ## Run T0 static validation (git diff --check, bash -n, both compose configs, optional shellcheck)
 	@./tests/run_static.sh
 
-test-unit: ## Run T1 unit regression test suite (PR01 98 + PR02 KU01-KU24 + FIX01 36 + FIX02 24)
+test-unit: ## Run T1 unit regression test suite (PR01 98 + PR02 KU01-KU24 + FIX01 36 + FIX02/Closure 27)
 	@./tests/unit/run_unit_tests.sh
 	@./tests/unit/run_review_fix_tests.sh
 	@./tests/unit/run_review_fix02_tests.sh
