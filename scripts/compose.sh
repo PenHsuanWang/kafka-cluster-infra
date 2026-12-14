@@ -19,6 +19,19 @@ kiq_detect_compose_cmd
 # Only verify running project ownership when not simply rendering `config`
 if [ "${1:-}" != "config" ]; then
     kiq_verify_project_identity
+    # In KRaft mode, load persisted KRAFT_CLUSTER_ID for lifecycle commands (restart, up, etc.)
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ] && [ -z "${KRAFT_CLUSTER_ID:-}" ]; then
+        if _cur_did="$(kiq_get_docker_daemon_id 2>/dev/null)"; then
+            _id_file="$(kiq_kraft_identity_file "$_cur_did" "$COMPOSE_PROJECT_NAME")"
+            if [ -f "$_id_file" ]; then
+                _persisted_cid="$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("cluster_id") or "").strip())' "$_id_file" 2>/dev/null || true)"
+                if [ -n "$_persisted_cid" ]; then
+                    KRAFT_CLUSTER_ID="$_persisted_cid"
+                    export KRAFT_CLUSTER_ID
+                fi
+            fi
+        fi
+    fi
 fi
 
 exec_compose() {
