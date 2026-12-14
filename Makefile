@@ -26,8 +26,8 @@ start: ## Start or reconcile the Kafka cluster with preflight, health, and readi
 stop: ## Stop project containers gracefully while preserving containers and data volumes
 	@./scripts/stop-cluster.sh stop
 
-restart: ## Restart project containers without deleting persistent volumes
-	@./scripts/compose.sh restart
+restart: ## Safely restart project containers (verifies KRaft storage identity; never deletes volumes)
+	@./scripts/stop-cluster.sh restart
 
 down: ## Remove project containers and network while preserving persistent data volumes
 	@./scripts/stop-cluster.sh down
@@ -99,11 +99,12 @@ validate: ## Validate configuration contract and effective Compose rendering for
 test-static: ## Run T0 static validation (git diff --check, bash -n, both compose configs, optional shellcheck)
 	@./tests/run_static.sh
 
-test-unit: ## Run T1 unit regression test suite (PR01 UT01-UT24 + R01-R15 + F01-F03 + PR02 KU01-KU24)
+test-unit: ## Run T1 unit regression test suite (PR01 98 + PR02 KU01-KU24 + PR02-FIX01 R01-R08)
 	@./tests/unit/run_unit_tests.sh
 	@./tests/unit/run_review_fix_tests.sh
 	@./tests/unit/run_review_fix02_tests.sh
 	@./tests/unit/run_kraft_unit_tests.sh
+	@./tests/unit/run_kraft_review_fix_tests.sh
 
 test-config: ## Run T2 effective Compose configuration test suite (PR01 CT01-CT12 + PR02 KC01-KC15)
 	@python3 ./tests/configuration/test_effective_config.py

@@ -16,22 +16,24 @@ kiq_load_runtime_config
 kiq_validate_config
 kiq_detect_compose_cmd
 
+# Restrict unsafe low-level mutating Compose commands in KRaft mode (R01):
+# Read-only and diagnostic commands (config, ps, logs, exec, pull, images, top, port, version, ls)
+# remain permitted; up/start/restart/run/create must go through the guarded lifecycle scripts
+# (scripts/start-cluster.sh or scripts/stop-cluster.sh) which verify all 6 KRaft volume identities.
+SUBCMD="${1:-}"
+if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ]; then
+    case "$SUBCMD" in
+        up|start|restart|run|create)
+            kiq_log_err "Direct 'scripts/compose.sh ${SUBCMD}' is restricted in KAFKA_RUNTIME=kraft to prevent unverified storage formatting or Cluster ID bypass (R01)."
+            kiq_log_err "Use guarded lifecycle entry points instead: 'KAFKA_RUNTIME=kraft make start' or 'KAFKA_RUNTIME=kraft make restart'."
+            exit 1
+            ;;
+    esac
+fi
+
 # Only verify running project ownership when not simply rendering `config`
-if [ "${1:-}" != "config" ]; then
+if [ "$SUBCMD" != "config" ]; then
     kiq_verify_project_identity
-    # In KRaft mode, load persisted KRAFT_CLUSTER_ID for lifecycle commands (restart, up, etc.)
-    if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ] && [ -z "${KRAFT_CLUSTER_ID:-}" ]; then
-        if _cur_did="$(kiq_get_docker_daemon_id 2>/dev/null)"; then
-            _id_file="$(kiq_kraft_identity_file "$_cur_did" "$COMPOSE_PROJECT_NAME")"
-            if [ -f "$_id_file" ]; then
-                _persisted_cid="$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("cluster_id") or "").strip())' "$_id_file" 2>/dev/null || true)"
-                if [ -n "$_persisted_cid" ]; then
-                    KRAFT_CLUSTER_ID="$_persisted_cid"
-                    export KRAFT_CLUSTER_ID
-                fi
-            fi
-        fi
-    fi
 fi
 
 exec_compose() {

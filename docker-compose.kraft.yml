@@ -50,12 +50,16 @@ services:
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_METADATA_LOG_DIR: /var/lib/kafka/data
       CLUSTER_ID: ${KRAFT_CLUSTER_ID:-}
+      KIQ_KRAFT_ALLOW_INITIAL_FORMAT: ${KIQ_KRAFT_ALLOW_INITIAL_FORMAT:-false}
 
       # Controller JVM heap & Java 17+ G1GC tuning
       KAFKA_HEAP_OPTS: -Xmx${KRAFT_CONTROLLER_HEAP_SIZE:-512M} -Xms${KRAFT_CONTROLLER_HEAP_SIZE:-512M}
       KAFKA_JVM_PERFORMANCE_OPTS: -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:G1HeapRegionSize=16M
+    entrypoint: ["/usr/local/bin/kiq-kraft-entrypoint.sh"]
+    command: ["/etc/confluent/docker/run"]
     volumes:
       - kraft-controller-1-metadata:/var/lib/kafka/data
+      - ./config/kraft/guarded-entrypoint.sh:/usr/local/bin/kiq-kraft-entrypoint.sh:ro
     mem_limit: ${KRAFT_CONTROLLER_MEMORY_LIMIT:-1G}
     cpus: ${KRAFT_CONTROLLER_CPU_LIMIT:-1.0}
     restart: unless-stopped
@@ -93,11 +97,15 @@ services:
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_METADATA_LOG_DIR: /var/lib/kafka/data
       CLUSTER_ID: ${KRAFT_CLUSTER_ID:-}
+      KIQ_KRAFT_ALLOW_INITIAL_FORMAT: ${KIQ_KRAFT_ALLOW_INITIAL_FORMAT:-false}
 
       KAFKA_HEAP_OPTS: -Xmx${KRAFT_CONTROLLER_HEAP_SIZE:-512M} -Xms${KRAFT_CONTROLLER_HEAP_SIZE:-512M}
       KAFKA_JVM_PERFORMANCE_OPTS: -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:G1HeapRegionSize=16M
+    entrypoint: ["/usr/local/bin/kiq-kraft-entrypoint.sh"]
+    command: ["/etc/confluent/docker/run"]
     volumes:
       - kraft-controller-2-metadata:/var/lib/kafka/data
+      - ./config/kraft/guarded-entrypoint.sh:/usr/local/bin/kiq-kraft-entrypoint.sh:ro
     mem_limit: ${KRAFT_CONTROLLER_MEMORY_LIMIT:-1G}
     cpus: ${KRAFT_CONTROLLER_CPU_LIMIT:-1.0}
     restart: unless-stopped
@@ -135,11 +143,15 @@ services:
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_METADATA_LOG_DIR: /var/lib/kafka/data
       CLUSTER_ID: ${KRAFT_CLUSTER_ID:-}
+      KIQ_KRAFT_ALLOW_INITIAL_FORMAT: ${KIQ_KRAFT_ALLOW_INITIAL_FORMAT:-false}
 
       KAFKA_HEAP_OPTS: -Xmx${KRAFT_CONTROLLER_HEAP_SIZE:-512M} -Xms${KRAFT_CONTROLLER_HEAP_SIZE:-512M}
       KAFKA_JVM_PERFORMANCE_OPTS: -XX:+UseG1GC -XX:MaxGCPauseMillis=20 -XX:InitiatingHeapOccupancyPercent=35 -XX:G1HeapRegionSize=16M
+    entrypoint: ["/usr/local/bin/kiq-kraft-entrypoint.sh"]
+    command: ["/etc/confluent/docker/run"]
     volumes:
       - kraft-controller-3-metadata:/var/lib/kafka/data
+      - ./config/kraft/guarded-entrypoint.sh:/usr/local/bin/kiq-kraft-entrypoint.sh:ro
     mem_limit: ${KRAFT_CONTROLLER_MEMORY_LIMIT:-1G}
     cpus: ${KRAFT_CONTROLLER_CPU_LIMIT:-1.0}
     restart: unless-stopped
@@ -188,6 +200,7 @@ services:
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:19092,EXTERNAL://${EXTERNAL_KAFKA_1_HOST:-localhost}:${EXTERNAL_KAFKA_1_PORT:-9092}
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       CLUSTER_ID: ${KRAFT_CLUSTER_ID:-}
+      KIQ_KRAFT_ALLOW_INITIAL_FORMAT: ${KIQ_KRAFT_ALLOW_INITIAL_FORMAT:-false}
 
       # Durability baseline (preserved verbatim from PR01 + explicit unclean leader election disabled)
       KAFKA_DEFAULT_REPLICATION_FACTOR: 3
@@ -223,8 +236,11 @@ services:
       KAFKA_NUM_REPLICA_FETCHERS: 4
       KAFKA_REPLICA_FETCH_MAX_BYTES: 1048576
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 3000
+    entrypoint: ["/usr/local/bin/kiq-kraft-entrypoint.sh"]
+    command: ["/etc/confluent/docker/run"]
     volumes:
       - kraft-broker-1-data:/var/lib/kafka/data
+      - ./config/kraft/guarded-entrypoint.sh:/usr/local/bin/kiq-kraft-entrypoint.sh:ro
     mem_limit: ${KAFKA_MEMORY_LIMIT:-2G}
     cpus: ${KAFKA_CPU_LIMIT:-2.0}
     restart: unless-stopped
@@ -273,6 +289,7 @@ services:
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:19093,EXTERNAL://${EXTERNAL_KAFKA_2_HOST:-localhost}:${EXTERNAL_KAFKA_2_PORT:-9093}
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       CLUSTER_ID: ${KRAFT_CLUSTER_ID:-}
+      KIQ_KRAFT_ALLOW_INITIAL_FORMAT: ${KIQ_KRAFT_ALLOW_INITIAL_FORMAT:-false}
 
       # Durability baseline
       KAFKA_DEFAULT_REPLICATION_FACTOR: 3
@@ -303,8 +320,11 @@ services:
       KAFKA_NUM_REPLICA_FETCHERS: 4
       KAFKA_REPLICA_FETCH_MAX_BYTES: 1048576
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 3000
+    entrypoint: ["/usr/local/bin/kiq-kraft-entrypoint.sh"]
+    command: ["/etc/confluent/docker/run"]
     volumes:
       - kraft-broker-2-data:/var/lib/kafka/data
+      - ./config/kraft/guarded-entrypoint.sh:/usr/local/bin/kiq-kraft-entrypoint.sh:ro
     mem_limit: ${KAFKA_MEMORY_LIMIT:-2G}
     cpus: ${KAFKA_CPU_LIMIT:-2.0}
     restart: unless-stopped
@@ -353,6 +373,7 @@ services:
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:19094,EXTERNAL://${EXTERNAL_KAFKA_3_HOST:-localhost}:${EXTERNAL_KAFKA_3_PORT:-9094}
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       CLUSTER_ID: ${KRAFT_CLUSTER_ID:-}
+      KIQ_KRAFT_ALLOW_INITIAL_FORMAT: ${KIQ_KRAFT_ALLOW_INITIAL_FORMAT:-false}
 
       # Durability baseline
       KAFKA_DEFAULT_REPLICATION_FACTOR: 3
@@ -383,8 +404,11 @@ services:
       KAFKA_NUM_REPLICA_FETCHERS: 4
       KAFKA_REPLICA_FETCH_MAX_BYTES: 1048576
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 3000
+    entrypoint: ["/usr/local/bin/kiq-kraft-entrypoint.sh"]
+    command: ["/etc/confluent/docker/run"]
     volumes:
       - kraft-broker-3-data:/var/lib/kafka/data
+      - ./config/kraft/guarded-entrypoint.sh:/usr/local/bin/kiq-kraft-entrypoint.sh:ro
     mem_limit: ${KAFKA_MEMORY_LIMIT:-2G}
     cpus: ${KAFKA_CPU_LIMIT:-2.0}
     restart: unless-stopped

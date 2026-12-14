@@ -34,19 +34,21 @@ RUN_ID_ARG="${KIQ_RUN_ID:-}"
 
 if [ "$#" -gt 0 ]; then
     case "$1" in
-        stop|down|purge)
+        stop|restart|down|purge)
             ACTION="$1"
             shift
             ;;
         -h|--help)
             cat <<'EOF'
-Usage: scripts/stop-cluster.sh [stop|down|purge] [--confirm-project <project>]
+Usage: scripts/stop-cluster.sh [stop|restart|down|purge] [--confirm-project <project>]
 
 Actions:
-  stop   Stop project containers gracefully; preserve containers and data volumes (default)
-  down   Remove project containers and network; preserve all persistent data volumes
-  purge  Destructively remove ONLY verified project-owned persistent data volumes.
-         Requires --confirm-project <exact-COMPOSE_PROJECT_NAME> or CONFIRM_PROJECT env var.
+  stop     Stop project containers gracefully; preserve containers and data volumes (default)
+  restart  Safely restart project containers (in KRaft mode, verifies all 6 volumes & Cluster ID
+           before restarting brokers/controllers with KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false)
+  down     Remove project containers and network; preserve all persistent data volumes
+  purge    Destructively remove ONLY verified project-owned persistent data volumes.
+           Requires --confirm-project <exact-COMPOSE_PROJECT_NAME> or CONFIRM_PROJECT env var.
 EOF
             exit 0
             ;;
@@ -114,6 +116,25 @@ case "$ACTION" in
             kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop
         fi
         kiq_log_ok "All services stopped for project '${COMPOSE_PROJECT_NAME}' (containers and data volumes preserved)"
+        ;;
+
+    restart)
+        kiq_verify_project_identity standard
+        kiq_log_info "=== Safe Restart (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}) ==="
+        if [ "$KAFKA_RUNTIME" = "kraft" ]; then
+            # Full 6-volume identity & metadata audit BEFORE mutating any container (R01)
+            if ! kiq_kraft_prepare_identity_and_storage --require-initialized; then
+                kiq_log_err "KRaft restart aborted (fail-closed): storage identity verification failed"
+                exit 1
+            fi
+            # Graceful ordered stop (brokers before controllers), then guarded start-cluster with KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false
+            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop kafka-ui jmx-exporter kafka-1 kafka-2 kafka-3 >/dev/null 2>&1 || true
+            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop kafka-controller-1 kafka-controller-2 kafka-controller-3 >/dev/null 2>&1 || true
+            KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false "${SCRIPT_DIR}/start-cluster.sh"
+        else
+            kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" restart
+            kiq_log_ok "Restart complete for project '${COMPOSE_PROJECT_NAME}' (data volumes preserved)"
+        fi
         ;;
 
     down)
@@ -286,9 +307,13 @@ for name, spec in vols.items():
             exit 1
         fi
 
-        # Remove persisted KRaft identity record ONLY after all verified KRaft volumes are deleted
+        # Remove persisted KRaft identity record ONLY after all verified KRaft volumes are deleted (R08)
+        # Fail closed on daemon ID query error, ownership mismatch, or file removal error!
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
-            kiq_kraft_remove_identity_record
+            if ! kiq_kraft_remove_identity_record; then
+                kiq_log_err "PARTIAL PURGE FAILURE for project '${COMPOSE_PROJECT_NAME}': removed=${removed_count} volume(s), but persisted KRaft identity record cleanup failed (evidence preserved)"
+                exit 1
+            fi
         fi
 
         kiq_log_ok "Purge complete for project '${COMPOSE_PROJECT_NAME}' (runtime=${KAFKA_RUNTIME}, ${removed_count} owned volume(s) removed; unrelated resources untouched)"
