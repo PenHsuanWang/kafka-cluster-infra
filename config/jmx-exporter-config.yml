@@ -1,5 +1,6 @@
 ---
-# JMX Exporter Configuration for Kafka
+# JMX Exporter Configuration for Kafka (standalone HTTP server mode)
+hostPort: kafka-1:9999
 lowercaseOutputName: true
 lowercaseOutputLabelNames: true
 

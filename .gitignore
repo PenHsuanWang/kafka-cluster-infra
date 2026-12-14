@@ -39,3 +39,8 @@ venv/
 # Test results (large JSON files)
 stress-test/test-results/*.json
 stress-test/test-results/*.png
+
+# Qualification & regression test scratch artifacts
+tests/.tmp/
+tests/artifacts/
+.pytest_cache/
