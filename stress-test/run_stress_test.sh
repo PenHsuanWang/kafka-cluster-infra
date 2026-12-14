@@ -41,27 +41,32 @@ echo -e "\n${GREEN}✓ Environment ready${NC}\n"
 echo -e "${YELLOW}Creating test topic...${NC}"
 
 if [ "$USE_LOCAL" = true ]; then
-    # Local cluster: use docker exec
-    docker exec kafka-1 kafka-topics --create \
-      --bootstrap-server kafka-1:19092 \
-      --topic ${TEST_TOPIC:-stress-test-topic} \
-      --partitions ${TOPIC_PARTITIONS:-12} \
-      --replication-factor ${TOPIC_REPLICATION_FACTOR:-3} \
-      --config min.insync.replicas=${TOPIC_MIN_ISR:-2} \
-      --config compression.type=lz4 \
-      --if-not-exists 2>/dev/null || true
+    # Local cluster: use project-scoped Compose wrapper (no hardcoded container name or error suppression)
+    REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    EXISTING_TOPICS=$("${REPO_ROOT}/scripts/compose.sh" exec -T kafka-1 kafka-topics --list --bootstrap-server kafka-1:19092)
+    if ! printf "%s\n" "$EXISTING_TOPICS" | grep -Fxq "${TEST_TOPIC:-stress-test-topic}"; then
+        "${REPO_ROOT}/scripts/compose.sh" exec -T kafka-1 kafka-topics --create \
+          --bootstrap-server kafka-1:19092 \
+          --topic "${TEST_TOPIC:-stress-test-topic}" \
+          --partitions "${TOPIC_PARTITIONS:-12}" \
+          --replication-factor "${TOPIC_REPLICATION_FACTOR:-3}" \
+          --config "min.insync.replicas=${TOPIC_MIN_ISR:-2}" \
+          --config compression.type=lz4
+    fi
 else
     # Remote cluster: use kafka-topics from local kafka installation or skip
     if command -v kafka-topics.sh &> /dev/null || command -v kafka-topics &> /dev/null; then
         KAFKA_CMD=$(command -v kafka-topics.sh || command -v kafka-topics)
-        $KAFKA_CMD --create \
-          --bootstrap-server ${KAFKA_BROKERS} \
-          --topic ${TEST_TOPIC:-stress-test-topic} \
-          --partitions ${TOPIC_PARTITIONS:-12} \
-          --replication-factor ${TOPIC_REPLICATION_FACTOR:-3} \
-          --config min.insync.replicas=${TOPIC_MIN_ISR:-2} \
-          --config compression.type=lz4 \
-          --if-not-exists 2>/dev/null || true
+        EXISTING_TOPICS=$($KAFKA_CMD --list --bootstrap-server "${KAFKA_BROKERS}")
+        if ! printf "%s\n" "$EXISTING_TOPICS" | grep -Fxq "${TEST_TOPIC:-stress-test-topic}"; then
+            $KAFKA_CMD --create \
+              --bootstrap-server "${KAFKA_BROKERS}" \
+              --topic "${TEST_TOPIC:-stress-test-topic}" \
+              --partitions "${TOPIC_PARTITIONS:-12}" \
+              --replication-factor "${TOPIC_REPLICATION_FACTOR:-3}" \
+              --config "min.insync.replicas=${TOPIC_MIN_ISR:-2}" \
+              --config compression.type=lz4
+        fi
     else
         echo -e "${YELLOW}⚠ kafka-topics command not found. Skipping topic creation.${NC}"
         echo -e "${YELLOW}  Please create topic '${TEST_TOPIC:-stress-test-topic}' manually on remote cluster.${NC}"

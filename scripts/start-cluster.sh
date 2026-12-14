@@ -1,111 +1,352 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# ==============================================================================
+# KIQ-PR01 Hardened Kafka Cluster Startup Workflow
+#
+# Implements the 11-stage fail-closed startup contract:
+#   1. Resolve runtime configuration
+#   2. Verify Docker daemon and Compose availability
+#   3. Validate effective Compose configuration & project identity
+#   4. Execute resource and storage preflight
+#   5. Start required ZooKeeper services (non-destructive, idempotent)
+#   6. Verify ZooKeeper ensemble readiness (1 leader + 2 followers, bounded deadline)
+#   7. Start required Kafka brokers (and optional auxiliary services)
+#   8. Verify broker registration and Kafka cluster metadata (bounded deadline)
+#   9. Verify full strict infrastructure health
+#  10. Execute bounded end-to-end readiness probe
+#  11. Report final status and effective endpoints
+#
+# Failure guarantee:
+#   - Never prints success banner on failed or timed-out stages
+#   - Preserves persistent data volumes and logs (never auto-purges)
+#   - Reports exact failed stage, service states, and safe diagnostic commands
+# ==============================================================================
 
-# Start script for Kafka cluster with pre-flight checks
+set -euo pipefail
 
-set -e
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/runtime.sh
+. "${SCRIPT_DIR}/lib/runtime.sh"
 
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
+CORE_ONLY=false
+for arg in "$@"; do
+    case "$arg" in
+        --core-only) CORE_ONLY=true ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: scripts/start-cluster.sh [--core-only]
 
-echo -e "${GREEN}=== Starting Production Kafka Cluster ===${NC}\n"
+Options:
+  --core-only  Start only required ZooKeeper (3) and Kafka (3) services
+               (skips optional kafka-ui and jmx-exporter)
 
-# Check Docker
-echo -e "${YELLOW}Checking Docker...${NC}"
-if ! command -v docker &> /dev/null; then
-    echo -e "${RED}Docker is not installed!${NC}"
-    exit 1
-fi
-echo -e "${GREEN}✓ Docker found${NC}"
-
-# Check Docker Compose
-echo -e "${YELLOW}Checking Docker Compose...${NC}"
-if ! command -v docker-compose &> /dev/null; then
-    echo -e "${RED}Docker Compose is not installed!${NC}"
-    exit 1
-fi
-echo -e "${GREEN}✓ Docker Compose found${NC}"
-
-# Check available memory
-echo -e "\n${YELLOW}Checking available memory...${NC}"
-AVAILABLE_MEM=$(free -g | awk '/^Mem:/{print $7}')
-if [ "$AVAILABLE_MEM" -lt 24 ]; then
-    echo -e "${YELLOW}⚠ Warning: Available memory (${AVAILABLE_MEM}GB) is less than recommended (24GB)${NC}"
-    echo -e "${YELLOW}Consider reducing KAFKA_HEAP_SIZE in .env or adding more RAM${NC}"
-else
-    echo -e "${GREEN}✓ Sufficient memory available (${AVAILABLE_MEM}GB)${NC}"
-fi
-
-# Check disk space
-echo -e "\n${YELLOW}Checking disk space...${NC}"
-AVAILABLE_DISK=$(df -BG . | awk 'NR==2 {print $4}' | sed 's/G//')
-if [ "$AVAILABLE_DISK" -lt 100 ]; then
-    echo -e "${YELLOW}⚠ Warning: Available disk space (${AVAILABLE_DISK}GB) is less than recommended (100GB)${NC}"
-else
-    echo -e "${GREEN}✓ Sufficient disk space (${AVAILABLE_DISK}GB)${NC}"
-fi
-
-# Pull latest images
-echo -e "\n${YELLOW}Pulling Docker images...${NC}"
-docker-compose pull
-
-# Start services
-echo -e "\n${YELLOW}Starting services...${NC}"
-docker-compose up -d
-
-# Wait for ZooKeeper
-echo -e "\n${YELLOW}Waiting for ZooKeeper ensemble...${NC}"
-for i in {1..30}; do
-    ZK_READY=0
-    for z in 1 2 3; do
-        STATUS=$(docker exec zookeeper-${z} bash -c "echo ruok | nc localhost 2181" 2>/dev/null || echo "failed")
-        if [ "$STATUS" = "imok" ]; then
-            ((ZK_READY++))
-        fi
-    done
-    
-    if [ "$ZK_READY" -eq 3 ]; then
-        echo -e "${GREEN}✓ All ZooKeeper nodes ready${NC}"
-        break
-    fi
-    
-    echo -n "."
-    sleep 2
+Environment overrides:
+  PROFILE=local-dev|integration|performance|legacy-8g
+  ENV_FILE=/path/to/env
+  COMPOSE_PROJECT_NAME=<project>
+  ZK_STARTUP_TIMEOUT_SECONDS=120
+  KAFKA_STARTUP_TIMEOUT_SECONDS=240
+  READINESS_PROBE_TIMEOUT_SECONDS=90
+EOF
+            exit 0
+            ;;
+        *)
+            kiq_log_err "Unknown argument: ${arg}"
+            exit 2
+            ;;
+    esac
 done
 
-# Wait for Kafka brokers
-echo -e "\n${YELLOW}Waiting for Kafka brokers...${NC}"
-for i in {1..60}; do
-    KAFKA_READY=0
-    for k in 1 2 3; do
-        PORT=$((19091 + k))
-        STATUS=$(docker exec kafka-${k} kafka-broker-api-versions --bootstrap-server localhost:${PORT} 2>/dev/null | grep -c "ApiVersion" || echo "0")
-        if [ "$STATUS" -gt "0" ]; then
-            ((KAFKA_READY++))
+CURRENT_STAGE="init"
+
+print_failure_diagnostics() {
+    local stage="$1"
+    local detail="$2"
+
+    printf "\n%b================================================================%b\n" "$KIQ_RED" "$KIQ_NC" >&2
+    printf "%bStartup FAILED at stage: %s%b\n" "$KIQ_RED" "$stage" "$KIQ_NC" >&2
+    printf "Reason: %s\n" "$detail" >&2
+    printf "Data safety: Persistent volumes and container logs have been preserved.\n" >&2
+
+    if [ -n "${COMPOSE_PROJECT_NAME:-}" ] && command -v "${KIQ_DOCKER_BIN:-docker}" >/dev/null 2>&1; then
+        printf "\nProject '%s' service states:\n" "$COMPOSE_PROJECT_NAME" >&2
+        local ps_out=""
+        if ps_out="$(kiq_docker_timeout "${COMMAND_TIMEOUT_SECONDS:-10}" ps -a \
+            --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+            --format '{{.Label "com.docker.compose.service"}}|{{.State}}|{{.Status}}' 2>/dev/null)"; then
+            local svc row st status
+            for svc in $KIQ_REQUIRED_SERVICES $KIQ_AUX_SERVICES; do
+                row="$(printf "%s\n" "$ps_out" | awk -F'|' -v s="$svc" '$1 == s {print $2 "|" $3; exit}')"
+                if [ -z "$row" ]; then
+                    printf "  - %-14s missing\n" "$svc" >&2
+                else
+                    IFS='|' read -r st status <<< "$row"
+                    printf "  - %-14s state=%-10s status=%s\n" "$svc" "$st" "$status" >&2
+                fi
+            done
+        else
+            printf "  (Unable to query Docker daemon for service states)\n" >&2
         fi
-    done
-    
-    if [ "$KAFKA_READY" -eq 3 ]; then
-        echo -e "${GREEN}✓ All Kafka brokers ready${NC}"
-        break
+        printf "\nSafe next diagnostic commands:\n" >&2
+        printf "  COMPOSE_PROJECT_NAME=%s %s/health-check.sh\n" "$COMPOSE_PROJECT_NAME" "$SCRIPT_DIR" >&2
+        printf "  docker compose -f %s -p %s logs --tail=50\n" "${KIQ_COMPOSE_FILE:-docker-compose.yml}" "$COMPOSE_PROJECT_NAME" >&2
     fi
-    
-    echo -n "."
-    sleep 2
-done
+    printf "%b================================================================%b\n" "$KIQ_RED" "$KIQ_NC" >&2
+}
 
-# Final status
-echo -e "\n${GREEN}=== Cluster Started Successfully ===${NC}\n"
-docker-compose ps
+fail_stage() {
+    local stage="$1"
+    local detail="$2"
+    local code="${3:-1}"
+    print_failure_diagnostics "$stage" "$detail"
+    exit "$code"
+}
 
-echo -e "\n${YELLOW}Access points:${NC}"
-echo -e "  Kafka Brokers (external): localhost:9092, localhost:9093, localhost:9094"
-echo -e "  Kafka Brokers (internal): kafka-1:19092, kafka-2:19093, kafka-3:19094"
-echo -e "  Kafka UI: http://localhost:8080"
-echo -e "  ZooKeeper: localhost:2181, localhost:2182, localhost:2183"
+# Wait helper for ZooKeeper ensemble readiness (1 leader + 2 followers = 3/3)
+wait_for_zookeeper_ensemble() {
+    local timeout_sec="$1"
+    local interval_sec="$2"
+    local deadline=$(($(date +%s) + timeout_sec))
 
-echo -e "\n${YELLOW}Next steps:${NC}"
-echo -e "  1. Run health check: ./scripts/health-check.sh"
-echo -e "  2. Create topics: ./scripts/create-topics.sh"
-echo -e "  3. Run performance test: ./scripts/performance-test.sh"
+    while true; do
+        local zk_ready=0
+        local zk_leaders=0
+        local zk_followers=0
+        local i svc srvr_out mode
+
+        for i in 1 2 3; do
+            svc="zookeeper-${i}"
+            local rem=$((deadline - $(date +%s)))
+            if [ "$rem" -le 0 ]; then
+                return 1
+            fi
+            local cmd_t="$COMMAND_TIMEOUT_SECONDS"
+            if [ "$rem" -lt "$cmd_t" ]; then
+                cmd_t="$rem"
+            fi
+
+            if srvr_out="$(kiq_compose_timeout "$cmd_t" exec -T "$svc" sh -c "echo srvr | nc localhost 2181" 2>/dev/null)"; then
+                mode="$(printf "%s\n" "$srvr_out" | awk -F': ' '/^Mode:/ {gsub(/\r/, "", $2); print $2; exit}')"
+                if [ "$mode" = "leader" ]; then
+                    zk_leaders=$((zk_leaders + 1))
+                    zk_ready=$((zk_ready + 1))
+                elif [ "$mode" = "follower" ]; then
+                    zk_followers=$((zk_followers + 1))
+                    zk_ready=$((zk_ready + 1))
+                fi
+            fi
+        done
+
+        if [ "$zk_ready" -eq 3 ] && [ "$zk_leaders" -eq 1 ] && [ "$zk_followers" -eq 2 ]; then
+            return 0
+        fi
+
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            return 124
+        fi
+        local rem_sleep=$((deadline - $(date +%s)))
+        if [ "$rem_sleep" -le 0 ]; then
+            return 124
+        fi
+        local sleep_for="$interval_sec"
+        if [ "$rem_sleep" -lt "$sleep_for" ]; then
+            sleep_for="$rem_sleep"
+        fi
+        sleep "$sleep_for"
+    done
+}
+
+# Wait helper for Kafka broker registration (all 3 brokers reachable & IDs 1,2,3 registered)
+wait_for_kafka_brokers() {
+    local timeout_sec="$1"
+    local interval_sec="$2"
+    local deadline=$(($(date +%s) + timeout_sec))
+
+    while true; do
+        local kafka_ready=0
+        local all_ids=""
+        local i svc port api_out ids
+
+        for i in 1 2 3; do
+            svc="kafka-${i}"
+            port=$((19091 + i))
+            local rem=$((deadline - $(date +%s)))
+            if [ "$rem" -le 0 ]; then
+                return 124
+            fi
+            local cmd_t="$COMMAND_TIMEOUT_SECONDS"
+            if [ "$rem" -lt "$cmd_t" ]; then
+                cmd_t="$rem"
+            fi
+
+            if api_out="$(kiq_compose_timeout "$cmd_t" exec -T "$svc" kafka-broker-api-versions --bootstrap-server "localhost:${port}" 2>/dev/null)"; then
+                ids="$(printf "%s\n" "$api_out" | awk 'match($0, /\(id: ([0-9]+)/) { s=substr($0, RSTART+5, RLENGTH-5); print s }' | sort -nu | tr '\n' ' ')"
+                if [ -n "$ids" ]; then
+                    kafka_ready=$((kafka_ready + 1))
+                    all_ids="${all_ids} ${ids}"
+                fi
+            fi
+        done
+
+        local id_ok=true
+        local expected
+        for expected in 1 2 3; do
+            case " ${all_ids} " in
+                *" ${expected} "*) ;;
+                *) id_ok=false ;;
+            esac
+        done
+
+        if [ "$kafka_ready" -eq 3 ] && [ "$id_ok" = "true" ]; then
+            return 0
+        fi
+
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            return 124
+        fi
+        local rem_sleep=$((deadline - $(date +%s)))
+        if [ "$rem_sleep" -le 0 ]; then
+            return 124
+        fi
+        local sleep_for="$interval_sec"
+        if [ "$rem_sleep" -lt "$sleep_for" ]; then
+            sleep_for="$rem_sleep"
+        fi
+        sleep "$sleep_for"
+    done
+}
+
+printf "%b=== KIQ-PR01 Hardened Kafka Cluster Startup ===%b\n\n" "$KIQ_BLUE" "$KIQ_NC"
+
+# Stage 1: Resolve runtime configuration
+CURRENT_STAGE="1.config_resolution"
+kiq_log_info "[Stage 1/11] Resolving runtime configuration..."
+kiq_load_runtime_config || fail_stage "$CURRENT_STAGE" "Failed to load runtime configuration"
+kiq_validate_config || fail_stage "$CURRENT_STAGE" "Runtime configuration failed contract validation"
+kiq_log_ok "Configuration resolved (project=${COMPOSE_PROJECT_NAME}, profile=${RESOURCE_PROFILE}, kafka=${KAFKA_VERSION})"
+
+# Stage 2: Verify Docker daemon and Compose availability
+CURRENT_STAGE="2.docker_and_compose"
+kiq_log_info "[Stage 2/11] Verifying Docker daemon and Compose CLI..."
+kiq_detect_compose_cmd || fail_stage "$CURRENT_STAGE" "Docker Compose v2+ is not available"
+kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" info >/dev/null 2>&1 || fail_stage "$CURRENT_STAGE" "Docker daemon is not reachable"
+kiq_log_ok "Docker daemon reachable; Compose CLI=${KIQ_COMPOSE_MODE} (${KIQ_COMPOSE_VERSION})"
+
+# Stage 3: Validate effective Compose configuration and project identity
+CURRENT_STAGE="3.compose_validation"
+kiq_log_info "[Stage 3/11] Validating effective Compose configuration and project identity..."
+kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --quiet || fail_stage "$CURRENT_STAGE" "Effective Compose configuration is invalid"
+kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project identity verification failed"
+kiq_log_ok "Compose configuration and project ownership verified"
+
+# Stage 4: Execute resource and storage preflight
+CURRENT_STAGE="4.preflight"
+kiq_log_info "[Stage 4/11] Executing resource and storage preflight..."
+"${SCRIPT_DIR}/preflight.sh" || fail_stage "$CURRENT_STAGE" "Preflight checks reported FATAL condition(s)"
+kiq_log_ok "Preflight checks passed"
+
+# Stage 5: Start required ZooKeeper services (idempotent & bounded; no forced pull or recreate)
+CURRENT_STAGE="5.start_zookeeper"
+kiq_log_info "[Stage 5/11] Starting ZooKeeper ensemble (zookeeper-1..3, timeout=${COMPOSE_UP_TIMEOUT_SECONDS}s)..."
+up_rc=0
+kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d zookeeper-1 zookeeper-2 zookeeper-3 || up_rc=$?
+if [ "$up_rc" -eq 124 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: 'docker compose up -d zookeeper-1..3' exceeded ${COMPOSE_UP_TIMEOUT_SECONDS}s" 124
+elif [ "$up_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "Failed to start ZooKeeper services (exit=${up_rc})"
+fi
+kiq_log_ok "ZooKeeper services started/reconciled"
+
+# Stage 6: Verify ZooKeeper ensemble readiness
+CURRENT_STAGE="6.verify_zookeeper"
+kiq_log_info "[Stage 6/11] Waiting for ZooKeeper ensemble quorum (timeout=${ZK_STARTUP_TIMEOUT_SECONDS}s)..."
+zk_rc=0
+wait_for_zookeeper_ensemble "$ZK_STARTUP_TIMEOUT_SECONDS" "$READINESS_POLL_INTERVAL_SECONDS" || zk_rc=$?
+if [ "$zk_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: ZooKeeper ensemble did not reach 3/3 ready (1 leader + 2 followers) within ${ZK_STARTUP_TIMEOUT_SECONDS}s" "$zk_rc"
+fi
+kiq_log_ok "ZooKeeper ensemble ready (1 leader + 2 followers)"
+
+# Stage 7: Start required Kafka brokers (bounded; plus optional auxiliary services)
+CURRENT_STAGE="7.start_kafka"
+kiq_log_info "[Stage 7/11] Starting Kafka brokers (kafka-1..3, timeout=${COMPOSE_UP_TIMEOUT_SECONDS}s)..."
+up_rc=0
+kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d kafka-1 kafka-2 kafka-3 || up_rc=$?
+if [ "$up_rc" -eq 124 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: 'docker compose up -d kafka-1..3' exceeded ${COMPOSE_UP_TIMEOUT_SECONDS}s" 124
+elif [ "$up_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "Failed to start Kafka brokers (exit=${up_rc})"
+fi
+if [ "$CORE_ONLY" = "false" ]; then
+    kiq_log_info "  Starting auxiliary services (kafka-ui, jmx-exporter)..."
+    aux_rc=0
+    kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d kafka-ui jmx-exporter || aux_rc=$?
+    if [ "$aux_rc" -ne 0 ]; then
+        kiq_log_warn "Auxiliary services encountered a startup error (exit=${aux_rc}); continuing core Kafka qualification."
+    fi
+fi
+kiq_log_ok "Kafka broker services started/reconciled"
+
+# Stage 8: Verify broker registration and Kafka cluster metadata
+CURRENT_STAGE="8.verify_kafka_brokers"
+kiq_log_info "[Stage 8/11] Waiting for all 3 Kafka brokers to register (timeout=${KAFKA_STARTUP_TIMEOUT_SECONDS}s)..."
+k_rc=0
+wait_for_kafka_brokers "$KAFKA_STARTUP_TIMEOUT_SECONDS" "$READINESS_POLL_INTERVAL_SECONDS" || k_rc=$?
+if [ "$k_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: All 3 Kafka brokers (IDs 1, 2, 3) did not become ready within ${KAFKA_STARTUP_TIMEOUT_SECONDS}s" "$k_rc"
+fi
+kiq_log_ok "All 3 Kafka brokers registered and responding"
+
+# Stage 9: Verify full infrastructure health (bounded) and extract Cluster ID for probe binding (R05)
+CURRENT_STAGE="9.strict_health"
+kiq_log_info "[Stage 9/11] Running strict cluster health qualification..."
+health_timeout=$((COMMAND_TIMEOUT_SECONDS * 6))
+health_json=""
+health_rc=0
+health_json="$(kiq_run_with_timeout "$health_timeout" "${SCRIPT_DIR}/health-check.sh" --json)" || health_rc=$?
+if [ "$health_rc" -eq 124 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: Strict cluster health qualification exceeded ${health_timeout}s" 124
+elif [ "$health_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "Strict cluster health qualification did not return HEALTHY (exit=${health_rc})"
+fi
+ESTABLISHED_CLUSTER_ID="$(python3 -c 'import json, sys; print((json.loads(sys.argv[1]).get("cluster_id") or "").strip())' "$health_json" 2>/dev/null || true)"
+if [ -z "$ESTABLISHED_CLUSTER_ID" ]; then
+    fail_stage "$CURRENT_STAGE" "Strict health succeeded but failed to extract Cluster ID for readiness probe binding"
+fi
+kiq_log_ok "Strict cluster health qualification passed (HEALTHY, cluster_id=${ESTABLISHED_CLUSTER_ID})"
+
+# Stage 10: Execute end-to-end readiness probe bound to established Cluster ID (R04, R05)
+CURRENT_STAGE="10.readiness_probe"
+kiq_log_info "[Stage 10/11] Executing bounded end-to-end readiness probe (timeout=${READINESS_PROBE_TIMEOUT_SECONDS}s)..."
+probe_outer_timeout=$((READINESS_PROBE_TIMEOUT_SECONDS + COMMAND_TIMEOUT_SECONDS + 10))
+probe_rc=0
+kiq_run_with_timeout "$probe_outer_timeout" "${SCRIPT_DIR}/readiness-probe.sh" \
+    --mode internal \
+    --expected-cluster-id "$ESTABLISHED_CLUSTER_ID" || probe_rc=$?
+if [ "$probe_rc" -eq 124 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: End-to-end readiness probe exceeded outer bound (${probe_outer_timeout}s)" 124
+elif [ "$probe_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "End-to-end readiness probe failed (exit=${probe_rc})"
+fi
+kiq_log_ok "End-to-end readiness probe passed"
+
+# Stage 11: Report final status and effective endpoints
+CURRENT_STAGE="11.report"
+printf "\n%b=== Cluster Ready (Project: %s) ===%b\n\n" "$KIQ_GREEN" "$COMPOSE_PROJECT_NAME" "$KIQ_NC"
+kiq_print_context_summary
+printf "\nEffective Endpoints:\n"
+printf "  Kafka External (PLAINTEXT): %s:%s, %s:%s, %s:%s (host bind: %s)\n" \
+    "$EXTERNAL_KAFKA_1_HOST" "$EXTERNAL_KAFKA_1_PORT" \
+    "$EXTERNAL_KAFKA_2_HOST" "$EXTERNAL_KAFKA_2_PORT" \
+    "$EXTERNAL_KAFKA_3_HOST" "$EXTERNAL_KAFKA_3_PORT" \
+    "$KAFKA_EXTERNAL_BIND_ADDRESS"
+printf "  Kafka Internal (Docker):    kafka-1:19092, kafka-2:19093, kafka-3:19094\n"
+printf "  Kafka UI (optional):        http://%s:%s\n" "$LOCAL_ADMIN_BIND_ADDRESS" "$KAFKA_UI_HOST_PORT"
+printf "  JMX Exporter (optional):    http://%s:%s/metrics\n" "$LOCAL_ADMIN_BIND_ADDRESS" "$JMX_EXPORTER_HOST_PORT"
+printf "  ZooKeeper (local admin):    %s:%s, %s:%s, %s:%s\n" \
+    "$LOCAL_ADMIN_BIND_ADDRESS" "$ZK_1_HOST_PORT" \
+    "$LOCAL_ADMIN_BIND_ADDRESS" "$ZK_2_HOST_PORT" \
+    "$LOCAL_ADMIN_BIND_ADDRESS" "$ZK_3_HOST_PORT"
+printf "\nNext commands:\n"
+printf "  make health\n"
+printf "  make readiness\n"
+printf "  make topics\n"

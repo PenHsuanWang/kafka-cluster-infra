@@ -1,0 +1,547 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# KIQ-PR01 Resource, Configuration & Storage Preflight Check (Hardened — R08)
+#
+# Severity levels:
+#   PASS    - Check verified and satisfied
+#   WARNING - Startup may proceed with documented risk
+#   UNKNOWN - Authoritative data could not be determined (never fabricated)
+#   FATAL   - Startup MUST NOT proceed (fail-closed)
+#
+# Accuracy guarantees (R08):
+#   - Distinguishes local_linux, docker_desktop, wsl2, and remote_daemon contexts
+#   - Never uses client filesystem df or client socket.bind() as remote daemon proof
+#   - Detects overlapping IPv4 CIDR ranges (not only identical CIDR strings)
+#   - Never converts Docker network/port inspection command failures into "no conflict"
+#
+# Exit codes:
+#   0 - No FATAL findings (startup allowed)
+#   1 - One or more FATAL findings (startup blocked)
+#   2 - Script usage or internal execution error
+# ==============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/runtime.sh
+. "${SCRIPT_DIR}/lib/runtime.sh"
+
+OUTPUT_JSON=false
+for arg in "$@"; do
+    case "$arg" in
+        --json) OUTPUT_JSON=true ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: scripts/preflight.sh [--json]
+
+Runs configuration, Docker daemon, Compose, topology, architecture, memory,
+authoritative Docker storage, image availability, host port ownership, and
+overlapping CIDR network subnet preflight checks.
+
+Environment overrides:
+  PROFILE=local-dev|integration|performance|legacy-8g
+  ENV_FILE=/path/to/env
+  COMPOSE_PROJECT_NAME=<project>
+  PREFLIGHT_STRICT_STORAGE=true|false
+  PREFLIGHT_REQUIRE_LOCAL_IMAGES=true|false
+EOF
+            exit 0
+            ;;
+        *)
+            kiq_log_err "Unknown argument: ${arg}"
+            exit 2
+            ;;
+    esac
+done
+
+CHECKS_LOG=""
+PASS_COUNT=0
+WARN_COUNT=0
+UNKNOWN_COUNT=0
+MANDATORY_UNKNOWN_COUNT=0
+FATAL_COUNT=0
+DAEMON_TOPOLOGY="unknown"
+ACTIVE_OVERRIDES=""
+
+record_check() {
+    local id="$1"
+    local status="$2"
+    local detail="$3"
+    local is_mandatory="${4:-false}"
+    detail="$(printf "%s" "$detail" | tr '\t\r\n' '   ')"
+    CHECKS_LOG="${CHECKS_LOG}${id}"$'\t'"${status}"$'\t'"${detail}"$'\n'
+
+    case "$status" in
+        PASS)    PASS_COUNT=$((PASS_COUNT + 1)) ;;
+        WARNING) WARN_COUNT=$((WARN_COUNT + 1)) ;;
+        UNKNOWN)
+            UNKNOWN_COUNT=$((UNKNOWN_COUNT + 1))
+            if [ "$is_mandatory" = "true" ]; then
+                MANDATORY_UNKNOWN_COUNT=$((MANDATORY_UNKNOWN_COUNT + 1))
+            fi
+            ;;
+        FATAL)   FATAL_COUNT=$((FATAL_COUNT + 1)) ;;
+    esac
+
+    if [ "$OUTPUT_JSON" = "false" ]; then
+        case "$status" in
+            PASS)    printf "%b[PASS]    %s: %s%b\n" "$KIQ_GREEN" "$id" "$detail" "$KIQ_NC" ;;
+            WARNING) printf "%b[WARNING] %s: %s%b\n" "$KIQ_YELLOW" "$id" "$detail" "$KIQ_NC" ;;
+            UNKNOWN) printf "%b[UNKNOWN] %s: %s%b\n" "$KIQ_YELLOW" "$id" "$detail" "$KIQ_NC" ;;
+            FATAL)   printf "%b[FATAL]   %s: %s%b\n" "$KIQ_RED" "$id" "$detail" "$KIQ_NC" ;;
+        esac
+    fi
+}
+
+emit_report_and_exit() {
+    local verdict="PASS"
+    local exit_code=0
+    if [ "$FATAL_COUNT" -gt 0 ]; then
+        verdict="FATAL"
+        exit_code=1
+    elif [ "$MANDATORY_UNKNOWN_COUNT" -gt 0 ]; then
+        verdict="BLOCKED"
+        exit_code=1
+    elif [ "$WARN_COUNT" -gt 0 ] || [ "$UNKNOWN_COUNT" -gt 0 ]; then
+        verdict="WARNING"
+        exit_code=0
+    fi
+
+    if [ "$OUTPUT_JSON" = "true" ]; then
+        python3 -c '
+import json, sys
+verdict, p, w, u, mu, f, project, profile, version, topo, overrides_raw, raw = sys.argv[1:13]
+checks = []
+for line in raw.splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t", 2)
+    if len(parts) == 3:
+        checks.append({"id": parts[0], "status": parts[1], "detail": parts[2]})
+
+print(json.dumps({
+    "verdict": verdict,
+    "project": project,
+    "profile": profile,
+    "kafka_version": version,
+    "daemon_topology": topo,
+    "overrides": [x for x in overrides_raw.split() if x],
+    "summary": {
+        "pass": int(p),
+        "warning": int(w),
+        "unknown": int(u),
+        "mandatory_unknown": int(mu),
+        "fatal": int(f),
+    },
+    "checks": checks,
+}, indent=2))
+' "$verdict" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$MANDATORY_UNKNOWN_COUNT" "$FATAL_COUNT" \
+  "${COMPOSE_PROJECT_NAME:-}" "${RESOURCE_PROFILE:-}" "${KAFKA_VERSION:-}" "$DAEMON_TOPOLOGY" "$ACTIVE_OVERRIDES" "$CHECKS_LOG"
+    else
+        printf "\nPreflight Summary: verdict=%s (topology=%s, pass=%d, warning=%d, unknown=%d, mandatory_unknown=%d, fatal=%d)\n" \
+            "$verdict" "$DAEMON_TOPOLOGY" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$MANDATORY_UNKNOWN_COUNT" "$FATAL_COUNT"
+        if [ -n "$ACTIVE_OVERRIDES" ]; then
+            printf "Active overrides: %s\n" "$ACTIVE_OVERRIDES"
+        fi
+    fi
+    exit "$exit_code"
+}
+
+if [ "$OUTPUT_JSON" = "false" ]; then
+    printf "%b=== KIQ-PR01 Preflight Check ===%b\n" "$KIQ_BLUE" "$KIQ_NC"
+fi
+
+# 1. Load & validate configuration contract
+if ! cfg_err="$(kiq_load_runtime_config 2>&1)"; then
+    record_check "config_load" "FATAL" "Failed to load runtime configuration: ${cfg_err}"
+    emit_report_and_exit
+fi
+kiq_load_runtime_config >/dev/null 2>&1
+
+if ! val_err="$(kiq_validate_config 2>&1)"; then
+    record_check "config_contract" "FATAL" "Configuration validation failed: ${val_err}"
+    emit_report_and_exit
+else
+    record_check "config_contract" "PASS" "Project=${COMPOSE_PROJECT_NAME}, Profile=${RESOURCE_PROFILE}, Kafka=${KAFKA_VERSION}, Heap=${KAFKA_HEAP_SIZE}, MemLimit=${KAFKA_MEMORY_LIMIT}"
+fi
+
+# 2. Docker CLI & Daemon connectivity + daemon topology classification (R08)
+if ! command -v "$KIQ_DOCKER_BIN" >/dev/null 2>&1; then
+    record_check "docker_cli" "FATAL" "Docker CLI '${KIQ_DOCKER_BIN}' not found in PATH"
+    emit_report_and_exit
+fi
+
+DOCKER_INFO_RAW=""
+if ! DOCKER_INFO_RAW="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
+    info --format '{{.OSType}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}|{{.DockerRootDir}}|{{.Driver}}|{{.OperatingSystem}}' 2>&1)"; then
+    record_check "docker_daemon" "FATAL" "Docker daemon unreachable: ${DOCKER_INFO_RAW}"
+    emit_report_and_exit
+fi
+
+IFS='|' read -r D_OSTYPE D_ARCH D_NCPU D_MEM_BYTES D_ROOT_DIR D_DRIVER D_OS <<< "$DOCKER_INFO_RAW"
+
+# Resolve effective Docker endpoint strictly by Docker CLI precedence (R14):
+#   1. Explicit DOCKER_CONTEXT (passed via --context to kiq_docker) -> must inspect context
+#   2. Else explicit DOCKER_HOST env var
+#   3. Else active context from `docker context show` + `docker context inspect`
+# NEVER silently assume local_linux if context inspection fails!
+ACTIVE_CONTEXT="unknown"
+DOCKER_ENDPOINT="unknown"
+ENDPOINT_RESOLUTION_FAILED=false
+
+if [ -n "${DOCKER_CONTEXT:-}" ]; then
+    ACTIVE_CONTEXT="$DOCKER_CONTEXT"
+    if ep_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context inspect "$ACTIVE_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" && [ -n "$ep_out" ]; then
+        DOCKER_ENDPOINT="$ep_out"
+    else
+        ENDPOINT_RESOLUTION_FAILED=true
+    fi
+elif [ -n "${DOCKER_HOST:-}" ]; then
+    ACTIVE_CONTEXT="DOCKER_HOST"
+    DOCKER_ENDPOINT="$DOCKER_HOST"
+else
+    if ctx_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context show 2>/dev/null)" && [ -n "$ctx_out" ]; then
+        ACTIVE_CONTEXT="$ctx_out"
+        if ep_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context inspect "$ACTIVE_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" && [ -n "$ep_out" ]; then
+            DOCKER_ENDPOINT="$ep_out"
+        else
+            ENDPOINT_RESOLUTION_FAILED=true
+        fi
+    else
+        ENDPOINT_RESOLUTION_FAILED=true
+    fi
+fi
+
+HOST_OS="$(uname -s 2>/dev/null || echo 'Unknown')"
+if [ "$ENDPOINT_RESOLUTION_FAILED" = "true" ] || [ "$DOCKER_ENDPOINT" = "unknown" ]; then
+    DAEMON_TOPOLOGY="unknown"
+else
+    case "$DOCKER_ENDPOINT" in
+        ssh://*|tcp://*|http://*|https://*|tls://*)
+            DAEMON_TOPOLOGY="remote_daemon"
+            ;;
+        unix://*)
+            case "${D_OS:-} ${ACTIVE_CONTEXT:-}" in
+                *"Docker Desktop"*|*"desktop-linux"*|*"colima"*|*"orbstack"*|*"lima"*)
+                    DAEMON_TOPOLOGY="docker_desktop"
+                    ;;
+                *"WSL"*|*"wsl"*|*"microsoft"*|*"Microsoft"*)
+                    DAEMON_TOPOLOGY="wsl2"
+                    ;;
+                *)
+                    if [ "$HOST_OS" = "Linux" ]; then
+                        if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+                            DAEMON_TOPOLOGY="wsl2"
+                        else
+                            DAEMON_TOPOLOGY="local_linux"
+                        fi
+                    elif [ "$HOST_OS" = "Darwin" ]; then
+                        DAEMON_TOPOLOGY="docker_desktop"
+                    else
+                        DAEMON_TOPOLOGY="unknown"
+                    fi
+                    ;;
+            esac
+            ;;
+        *)
+            DAEMON_TOPOLOGY="unknown"
+            ;;
+    esac
+fi
+
+record_check "docker_daemon" "PASS" "Connected (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, endpoint=${DOCKER_ENDPOINT}, os=${D_OS}, arch=${D_ARCH}, cpus=${D_NCPU}, driver=${D_DRIVER})"
+if [ "$DAEMON_TOPOLOGY" = "unknown" ]; then
+    # Mandatory precondition (F02): unresolved daemon identity must fail closed even if storage succeeds
+    record_check "daemon_identity" "UNKNOWN" "Mandatory precondition blocked: effective Docker daemon identity/endpoint could not be authoritatively resolved (context=${ACTIVE_CONTEXT}); refusing startup and disabling client-side assumptions" "true"
+fi
+
+# 3. Compose CLI availability
+if compose_err="$(kiq_detect_compose_cmd 2>&1)"; then
+    kiq_detect_compose_cmd >/dev/null 2>&1
+    if [ "$KIQ_COMPOSE_MODE" = "plugin" ]; then
+        record_check "compose_cli" "PASS" "Using modern 'docker compose' (${KIQ_COMPOSE_VERSION})"
+    else
+        record_check "compose_cli" "WARNING" "Using fallback '${KIQ_LEGACY_COMPOSE_BIN}' (${KIQ_COMPOSE_VERSION}); prefer 'docker compose' plugin"
+    fi
+else
+    record_check "compose_cli" "FATAL" "${compose_err}"
+    emit_report_and_exit
+fi
+
+# 4. Effective Compose config validation
+if compose_cfg_err="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --quiet 2>&1)"; then
+    record_check "compose_config" "PASS" "Effective Compose configuration valid (${KIQ_COMPOSE_FILE})"
+else
+    record_check "compose_config" "FATAL" "Invalid Compose configuration: ${compose_cfg_err}"
+    emit_report_and_exit
+fi
+
+# 5. Project identity ownership check
+if id_err="$(kiq_verify_project_identity 2>&1)"; then
+    record_check "project_identity" "PASS" "Project '${COMPOSE_PROJECT_NAME}' ownership verified for ${KIQ_REPO_ROOT}"
+else
+    record_check "project_identity" "FATAL" "${id_err}"
+fi
+
+# 6. CPU architecture compatibility
+case "$D_ARCH" in
+    x86_64|amd64|aarch64|arm64)
+        record_check "cpu_architecture" "PASS" "Docker daemon architecture '${D_ARCH}' is supported by pinned multi-arch images"
+        ;;
+    *)
+        record_check "cpu_architecture" "WARNING" "Unverified Docker daemon architecture '${D_ARCH}'; image compatibility not qualified"
+        ;;
+esac
+
+# 7. Memory budget vs Docker daemon capacity
+kafka_heap_mib="$(kiq_size_to_mib "$KAFKA_HEAP_SIZE")"
+kafka_mem_mib="$(kiq_size_to_mib "$KAFKA_MEMORY_LIMIT")"
+zk_heap_mib="$(kiq_size_to_mib "$ZK_HEAP_SIZE")"
+zk_mem_mib="$(kiq_size_to_mib "$ZK_MEMORY_LIMIT")"
+ui_mem_mib="$(kiq_size_to_mib "$KAFKA_UI_MEMORY_LIMIT")"
+jmx_mem_mib="$(kiq_size_to_mib "$JMX_EXPORTER_MEMORY_LIMIT")"
+
+total_heap_mib=$(( (kafka_heap_mib * 3) + (zk_heap_mib * 3) ))
+total_limits_mib=$(( (kafka_mem_mib * 3) + (zk_mem_mib * 3) + ui_mem_mib + jmx_mem_mib ))
+
+if [[ "${D_MEM_BYTES:-}" =~ ^[0-9]+$ ]] && [ "$D_MEM_BYTES" -gt 0 ]; then
+    daemon_mem_mib=$(( D_MEM_BYTES / 1048576 ))
+    if [ "$total_heap_mib" -ge "$daemon_mem_mib" ]; then
+        record_check "memory_budget" "FATAL" "Requested JVM heap (${total_heap_mib} MiB) meets/exceeds Docker daemon RAM (${daemon_mem_mib} MiB). Select a smaller profile (e.g. PROFILE=local-dev)."
+    elif [ "$total_limits_mib" -gt "$daemon_mem_mib" ]; then
+        record_check "memory_budget" "WARNING" "Sum of container limits (${total_limits_mib} MiB; JVM heap ${total_heap_mib} MiB) exceeds Docker daemon RAM (${daemon_mem_mib} MiB); page cache / OOM risk under load."
+    else
+        record_check "memory_budget" "PASS" "Docker daemon RAM=${daemon_mem_mib} MiB; total JVM heap=${total_heap_mib} MiB; total container limits=${total_limits_mib} MiB"
+    fi
+else
+    record_check "memory_budget" "UNKNOWN" "Docker daemon memory capacity could not be determined from 'docker info'"
+fi
+
+# 8. Required image availability / pull capability
+REQUIRED_IMAGES="confluentinc/cp-zookeeper:${KAFKA_VERSION} confluentinc/cp-kafka:${KAFKA_VERSION} ${KAFKA_UI_IMAGE} ${JMX_EXPORTER_IMAGE}"
+MISSING_LOCAL=""
+UNPULLABLE=""
+
+for img in $REQUIRED_IMAGES; do
+    if ! kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" image inspect "$img" >/dev/null 2>&1; then
+        MISSING_LOCAL="${MISSING_LOCAL} ${img}"
+        if [ "${PREFLIGHT_REQUIRE_LOCAL_IMAGES:-false}" = "true" ]; then
+            UNPULLABLE="${UNPULLABLE} ${img}"
+        else
+            if ! kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" manifest inspect "$img" >/dev/null 2>&1; then
+                UNPULLABLE="${UNPULLABLE} ${img}"
+            fi
+        fi
+    fi
+done
+
+if [ -n "$UNPULLABLE" ]; then
+    record_check "required_images" "FATAL" "Required image(s) missing locally and not reachable/pullable:${UNPULLABLE}"
+elif [ -n "$MISSING_LOCAL" ]; then
+    record_check "required_images" "WARNING" "Image(s) not cached locally (verified pullable):${MISSING_LOCAL}"
+else
+    record_check "required_images" "PASS" "All 4 pinned required images are cached locally"
+fi
+
+# 9. Authoritative Docker storage check (R08 — never substitute client df for remote/VM daemons)
+STORAGE_MEASURED=false
+STORAGE_AVAIL_KB=""
+STORAGE_SOURCE=""
+
+EXISTING_VOL_COUNT="unknown"
+if EXISTING_VOLS="$(kiq_list_owned_volumes standard 2>/dev/null)"; then
+    EXISTING_VOL_COUNT="$(printf "%s\n" "$EXISTING_VOLS" | awk 'NF{c++} END{print c+0}')"
+fi
+
+# Case A: ONLY for genuine local_linux daemon, host df on DockerRootDir is authoritative
+if [ "$DAEMON_TOPOLOGY" = "local_linux" ] && [ -n "${D_ROOT_DIR:-}" ] && [ -d "$D_ROOT_DIR" ]; then
+    if df_line="$(df -Pk "$D_ROOT_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"; then
+        if [[ "$df_line" =~ ^[0-9]+$ ]]; then
+            STORAGE_AVAIL_KB="$df_line"
+            STORAGE_MEASURED=true
+            STORAGE_SOURCE="local Linux DockerRootDir (${D_ROOT_DIR})"
+        fi
+    fi
+fi
+
+# Case B: docker_desktop / wsl2 / remote_daemon (or unreadable local RootDir) — daemon-side probe via cached Kafka image
+if [ "$STORAGE_MEASURED" = "false" ] && [ "${PREFLIGHT_DISABLE_STORAGE_PROBE:-false}" != "true" ]; then
+    if kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" image inspect "confluentinc/cp-kafka:${KAFKA_VERSION}" >/dev/null 2>&1; then
+        if df_line="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
+            run --rm --entrypoint df "confluentinc/cp-kafka:${KAFKA_VERSION}" -Pk /var/lib/kafka/data 2>/dev/null | awk 'NR==2 {print $4}')"; then
+            if [[ "$df_line" =~ ^[0-9]+$ ]]; then
+                STORAGE_AVAIL_KB="$df_line"
+                STORAGE_MEASURED=true
+                STORAGE_SOURCE="Docker daemon volume filesystem (topology=${DAEMON_TOPOLOGY}, os=${D_OS}, RootDir=${D_ROOT_DIR})"
+            fi
+        fi
+    fi
+fi
+
+if [ "$STORAGE_MEASURED" = "true" ]; then
+    avail_gb=$(( STORAGE_AVAIL_KB / 1048576 ))
+    avail_mb=$(( STORAGE_AVAIL_KB / 1024 ))
+    if [ "$avail_gb" -lt "$PREFLIGHT_MIN_DISK_GB" ]; then
+        record_check "docker_storage" "FATAL" "Insufficient Docker storage on ${STORAGE_SOURCE}: ${avail_mb} MiB (${avail_gb} GiB) available to broker user (hard floor: ${PREFLIGHT_MIN_DISK_GB} GiB; existing owned volumes: ${EXISTING_VOL_COUNT})"
+    elif [ "$avail_gb" -lt "$PREFLIGHT_WARN_DISK_GB" ]; then
+        record_check "docker_storage" "WARNING" "Low Docker storage on ${STORAGE_SOURCE}: ${avail_gb} GiB (${avail_mb} MiB) available (recommended >= ${PREFLIGHT_WARN_DISK_GB} GiB; existing owned volumes: ${EXISTING_VOL_COUNT})"
+    else
+        record_check "docker_storage" "PASS" "Docker storage on ${STORAGE_SOURCE}: ${avail_gb} GiB available (existing owned volumes: ${EXISTING_VOL_COUNT})"
+    fi
+else
+    # Mandatory storage precondition fails closed by default when unverified (R14).
+    # Narrow explicit override PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true is recorded in output.
+    if [ "${PREFLIGHT_ALLOW_UNVERIFIED_STORAGE:-false}" = "true" ]; then
+        ACTIVE_OVERRIDES="${ACTIVE_OVERRIDES} PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true"
+        record_check "docker_storage" "UNKNOWN" "Authoritative Docker daemon storage unverified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}); continuing ONLY due to explicit override PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true" "false"
+    else
+        record_check "docker_storage" "UNKNOWN" "Mandatory precondition blocked: authoritative Docker daemon volume storage could not be verified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, RootDir=${D_ROOT_DIR}); pull 'confluentinc/cp-kafka:${KAFKA_VERSION}' first ('make pull') or opt in explicitly with PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true" "true"
+    fi
+fi
+
+# 10. Host port availability & project ownership check (fail-closed on docker ps failure; no client socket bind for remote daemons) (R08)
+PROJECT_PORTS=""
+ALL_DOCKER_PORTS=""
+PORT_QUERY_FAILED=false
+
+if ! PROJECT_PORTS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
+    ps --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '{{.Ports}}' 2>&1)"; then
+    PORT_QUERY_FAILED=true
+fi
+if [ "$PORT_QUERY_FAILED" = "false" ] && ! ALL_DOCKER_PORTS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
+    ps --format '{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Ports}}' 2>&1)"; then
+    PORT_QUERY_FAILED=true
+fi
+
+if [ "$PORT_QUERY_FAILED" = "true" ]; then
+    record_check "host_ports" "FATAL" "Failed to query running Docker containers for port conflict detection (fail-closed)"
+else
+    PORT_CONFLICTS=""
+    REMOTE_HOST_PORT_UNVERIFIED=false
+    CHECK_PORT_SPECS="
+EXTERNAL_KAFKA_1_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_1_PORT}
+EXTERNAL_KAFKA_2_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_2_PORT}
+EXTERNAL_KAFKA_3_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_3_PORT}
+ZK_1_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${ZK_1_HOST_PORT}
+ZK_2_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${ZK_2_HOST_PORT}
+ZK_3_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${ZK_3_HOST_PORT}
+KAFKA_1_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_1_JMX_HOST_PORT}
+KAFKA_2_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_2_JMX_HOST_PORT}
+KAFKA_3_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_3_JMX_HOST_PORT}
+KAFKA_UI_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_UI_HOST_PORT}
+JMX_EXPORTER_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${JMX_EXPORTER_HOST_PORT}
+"
+
+    for spec in $CHECK_PORT_SPECS; do
+        IFS=':' read -r p_name p_bind p_port <<< "$spec"
+        # Skip if already owned by THIS Compose project
+        if printf "%s\n" "$PROJECT_PORTS" | grep -Eq ":${p_port}->"; then
+            continue
+        fi
+        # Check if owned by another Docker container (authoritative on both local and remote daemons)
+        other_owner="$(printf "%s\n" "$ALL_DOCKER_PORTS" | awk -F'|' -v proj="$COMPOSE_PROJECT_NAME" -v port=":${p_port}->" '$1 != proj && index($3, port) > 0 {print $2 " (project=" ($1==""?"none":$1) ")"; exit}')"
+        if [ -n "$other_owner" ]; then
+            PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(${p_port} used by container ${other_owner})"
+            continue
+        fi
+        # Local socket bind test ONLY for confirmed local daemons (NEVER for remote_daemon or unknown!) (R14)
+        if [ "$DAEMON_TOPOLOGY" = "remote_daemon" ] || [ "$DAEMON_TOPOLOGY" = "unknown" ]; then
+            REMOTE_HOST_PORT_UNVERIFIED=true
+        elif command -v python3 >/dev/null 2>&1 && [ "${PREFLIGHT_SKIP_HOST_PORT_BIND_TEST:-false}" != "true" ]; then
+            bind_rc=0
+            python3 -c '
+import errno, socket, sys
+bind_addr = sys.argv[1]
+port = int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind((bind_addr, port))
+except OSError as exc:
+    if exc.errno == errno.EADDRNOTAVAIL:
+        sys.exit(2)
+    sys.exit(1)
+finally:
+    s.close()
+' "$p_bind" "$p_port" || bind_rc=$?
+            if [ "$bind_rc" -eq 1 ]; then
+                PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(${p_bind}:${p_port} already in use on host)"
+            elif [ "$bind_rc" -eq 2 ]; then
+                PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(bind address ${p_bind} not available on local host)"
+            fi
+        fi
+    done
+
+    if [ -n "$PORT_CONFLICTS" ]; then
+        record_check "host_ports" "FATAL" "Port conflict(s) detected:${PORT_CONFLICTS}"
+    elif [ "$REMOTE_HOST_PORT_UNVERIFIED" = "true" ]; then
+        record_check "host_ports" "UNKNOWN" "No Docker container port conflicts on remote daemon; non-Docker processes on remote host cannot be verified via client-side socket bind"
+    else
+        record_check "host_ports" "PASS" "All 11 configured host ports are available or owned by project '${COMPOSE_PROJECT_NAME}'"
+    fi
+fi
+
+# 11. Docker network overlapping CIDR conflict check (fail-closed on network ls/inspect failure) (R08)
+NET_NAME="$(kiq_project_network_name)"
+NET_INSPECT_FAILED=false
+NET_SUBNET_ROWS=""
+
+if ! NET_IDS="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network ls --format '{{.Name}}' 2>&1)"; then
+    NET_INSPECT_FAILED=true
+    NET_ERR_DETAIL="docker network ls failed: $(printf "%s" "$NET_IDS" | head -n 1)"
+else
+    while IFS= read -r existing_net; do
+        [ -z "$existing_net" ] && continue
+        existing_subnets=""
+        if ! existing_subnets="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network inspect \
+            -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "$existing_net" 2>&1)"; then
+            NET_INSPECT_FAILED=true
+            NET_ERR_DETAIL="docker network inspect failed for '${existing_net}': $(printf "%s" "$existing_subnets" | head -n 1)"
+            break
+        fi
+        local_sn=""
+        for local_sn in $existing_subnets; do
+            [ -z "$local_sn" ] && continue
+            NET_SUBNET_ROWS="${NET_SUBNET_ROWS}${existing_net}|${local_sn}"$'\n'
+        done
+    done <<< "$NET_IDS"
+fi
+
+if [ "$NET_INSPECT_FAILED" = "true" ]; then
+    record_check "docker_network" "FATAL" "Failed to inspect Docker networks (fail-closed): ${NET_ERR_DETAIL}"
+else
+    net_conflict_msg=""
+    if net_conflict_msg="$(python3 -c '
+import ipaddress, sys
+target_net = sys.argv[1]
+target_cidr = ipaddress.ip_network(sys.argv[2], strict=False)
+rows = sys.argv[3]
+for line in rows.splitlines():
+    if not line.strip() or "|" not in line:
+        continue
+    name, sn = line.split("|", 1)
+    try:
+        existing_cidr = ipaddress.ip_network(sn.strip(), strict=False)
+    except ValueError:
+        continue
+    if name == target_net:
+        if existing_cidr != target_cidr:
+            print(f"Existing project network {target_net} uses subnet {existing_cidr}, conflicting with configured SUBNET={target_cidr}")
+            sys.exit(1)
+    elif target_cidr.version == existing_cidr.version and target_cidr.overlaps(existing_cidr):
+        print(f"Configured SUBNET={target_cidr} overlaps existing unrelated Docker network {name} ({existing_cidr})")
+        sys.exit(1)
+' "$NET_NAME" "$SUBNET" "$NET_SUBNET_ROWS" 2>&1)"; then
+        record_check "docker_network" "PASS" "Network '${NET_NAME}' (subnet ${SUBNET}) has no overlapping CIDR conflicts"
+    else
+        record_check "docker_network" "FATAL" "${net_conflict_msg}"
+    fi
+fi
+
+# 12. Security boundary warning for non-loopback PLAINTEXT bindings
+if [ "$KAFKA_EXTERNAL_BIND_ADDRESS" != "127.0.0.1" ] || [ "$LOCAL_ADMIN_BIND_ADDRESS" != "127.0.0.1" ]; then
+    record_check "security_boundary" "WARNING" "Non-loopback bind configured (external=${KAFKA_EXTERNAL_BIND_ADDRESS}, admin=${LOCAL_ADMIN_BIND_ADDRESS}). PR01 uses unencrypted/unauthenticated PLAINTEXT; restrict to trusted private networks only."
+else
+    record_check "security_boundary" "PASS" "Conservative loopback bind addresses active (127.0.0.1); PLAINTEXT not exposed externally"
+fi
+
+emit_report_and_exit
