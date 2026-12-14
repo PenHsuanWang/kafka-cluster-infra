@@ -3,13 +3,13 @@
 ## A. Executive Summary
 
 - **Work Package:** KIQ-PR01 — Runtime & Configuration Hardening (Phase I — Infrastructure Foundation, Priority P0)
-- **Implementation Status:** Complete (all ten work items WP01.1–WP01.10 implemented; all confirmed baseline defects F01–F18 addressed)
+- **Implementation Status:** Complete (all ten work items WP01.1–WP01.10 implemented; all confirmed baseline defects F01–F18 and independent review findings R01–R09 addressed — see [KIQ_PR01_REVIEW_FIX_REPORT.md](KIQ_PR01_REVIEW_FIX_REPORT.md))
 - **Qualification Status:**
   - T0 Static Validation: 6 PASS, 0 FAIL, 1 BLOCKED (`shellcheck` not installed)
-  - T1 Unit Regression Tests (`UT01`–`UT24`): 24 PASS, 0 FAIL
+  - T1 Unit Regression Tests (`UT01`–`UT24` + `RF_R01_1`–`RF_R09_4`): 66 PASS, 0 FAIL
   - T2 Effective Configuration Tests (`CT01`–`CT12`): 12 PASS, 0 FAIL
   - T3 Real Docker Runtime Integration (`IT01`–`IT17`): BLOCKED by Docker Desktop VM `/dev/vda1` storage exhaustion (`0 MiB` available to non-root broker UID 1000; unrelated user images/volumes/build cache intentionally preserved per Section 15)
-  - T4 Connectivity Qualification (`NET01`–`NET04`): BLOCKED (`NET01`/`NET02`/`NET04` live broker blocked by Docker VM storage; `NET03` blocked by absence of an independent remote VM; `NET04` endpoint-rejection logic verified via unit test `UT24`)
+  - T4 Connectivity Qualification (`NET01`–`NET04`): BLOCKED (`NET01`/`NET02`/`NET04` live broker blocked by Docker VM storage; `NET03` blocked by absence of an independent remote VM; `NET04` endpoint-rejection logic verified via unit tests `UT24` and `RF_R05_*`)
 - **Overall Verdict:** **`KIQ_PR01_IMPLEMENTED_QUALIFICATION_PENDING`**
 
 ---
@@ -101,7 +101,8 @@ All parameters are parsed safely without shell execution via `scripts/lib/runtim
 | `KAFKA_UI_MEMORY_LIMIT` / `CPU_LIMIT` | `512M` / `0.5` | Size / vCPUs | Kafka UI container limits | Memory `>= 256M`, CPU `> 0` |
 | `JMX_EXPORTER_MEMORY_LIMIT` / `CPU_LIMIT` | `256M` / `0.25` | Size / vCPUs | JMX Exporter container limits | Memory `>= 128M`, CPU `> 0` |
 | `LOG_RETENTION_HOURS` | `168` | Integer hours | Broker `log.retention.hours` | Positive integer `>= 1` |
-| `SUBNET` | `172.25.0.0/16` | IPv4 CIDR (`/8..30`) | Docker bridge subnet | Valid IPv4 CIDR; checked for conflicts in preflight |
+| `SUBNET` | `172.25.0.0/16` | IPv4 CIDR (`/8..30`) | Docker bridge subnet | Valid IPv4 CIDR; checked for overlapping CIDR conflicts in preflight |
+| `COMPOSE_UP_TIMEOUT_SECONDS` | `180` | Integer seconds | Bounded `docker compose up/stop/down` deadline | Positive integer `>= 1` |
 | `ZK_STARTUP_TIMEOUT_SECONDS` | `120` | Integer seconds | ZooKeeper readiness deadline | Positive integer `>= 1` |
 | `KAFKA_STARTUP_TIMEOUT_SECONDS` | `240` | Integer seconds | Broker registration deadline | Positive integer `>= 1` |
 | `READINESS_PROBE_TIMEOUT_SECONDS` | `90` | Integer seconds | End-to-end probe deadline | Positive integer `>= 1` |

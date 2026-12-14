@@ -2,7 +2,7 @@
 
 ## A. Test Environment
 
-- **Execution Timestamp (UTC):** `2026-12-14T05:10:00Z`
+- **Execution Timestamp (UTC):** `2026-12-14T05:44:09Z` (re-verified after KIQ-PR01-FIX review remediation `R01`–`R09`)
 - **Host OS & CPU Architecture:** macOS (`Darwin 25.5.0`, `arm64`)
 - **Docker Engine:** Client `29.1.3` (`darwin/arm64`) / Server Docker Desktop `4.70.0` Engine `29.4.0` (`linux/arm64`)
 - **Docker Compose:** Plugin `v5.1.2` (`docker compose`); standalone `docker-compose` `5.0.1` also present
@@ -27,10 +27,10 @@
 | Test Tier | Passed | Failed | Blocked | Not Run | Skipped | Notes |
 |---|---:|---:|---:|---:|---:|---|
 | Static (`T0`) | 6 | 0 | 1 | 0 | 0 | `T0.7` ShellCheck blocked (binary unavailable) |
-| Unit (`T1`: `UT01`–`UT24`) | 24 | 0 | 0 | 0 | 0 | Mocked unit & fail-closed regression coverage |
+| Unit (`T1`: `UT01`–`UT24` + `RF_R01`–`RF_R09`) | 66 | 0 | 0 | 0 | 0 | 24 baseline unit + 42 review-remediation regression tests (mocked) |
 | Configuration (`T2`: `CT01`–`CT12`) | 12 | 0 | 0 | 0 | 0 | Inspected effective `docker compose config --format json` |
-| Runtime (`T3`: `IT01`–`IT17`) | 0 | 0 | 17 | 0 | 0 | Preflight fail-closed gate exited `3` (`BLOCKED`) due to Docker VM `/dev/vda1` 0 bytes free |
-| Connectivity (`T4`: `NET01`–`NET04`) | 0 | 0 | 4 | 0 | 0 | Live broker blocked by Docker VM storage; `NET03` also lacks independent VM (`NET04` negative logic verified in `UT24`) |
+| Runtime (`T3`: `IT01`–`IT17`) | 0 | 0 | 17 | 0 | 0 | Clean-shell runner exited `3` (`QUALIFICATION_PENDING`) due to Docker VM `/dev/vda1` 0 bytes free |
+| Connectivity (`T4`: `NET01`–`NET04`) | 0 | 0 | 4 | 0 | 0 | Live broker blocked by Docker VM storage; `NET03` also lacks independent VM (`NET04` logic verified in `UT24`/`RF_R05_*`) |
 
 > Note: Mocked unit tests (`UT01`–`UT24`) are strictly separated from live runtime tests (`IT01`–`IT17`, `NET01`–`NET04`) and are never counted as real Kafka runtime evidence.
 
@@ -183,4 +183,4 @@ make test-integration
 
 **`KIQ_PR01_IMPLEMENTED_QUALIFICATION_PENDING`**
 
-Implementation of all KIQ-PR01 work packages (`WP01.1`–`WP01.10`), static checks (`T0` except unavailable `shellcheck`), unit regression tests (`T1`: 24/24 PASS), and effective configuration tests (`T2`: 12/12 PASS) is complete. Live Docker runtime qualification (`IT01`–`IT17`, `NET01`–`NET02`, live `NET04`) and independent remote VM verification (`NET03`) remain explicitly **BLOCKED** pending an execution host with available Docker volume storage and a second client VM.
+Implementation of all KIQ-PR01 work packages (`WP01.1`–`WP01.10`) and independent review remediations (`R01`–`R09`), static checks (`T0` except unavailable `shellcheck`), unit regression tests (`T1`: 66/66 PASS), and effective configuration tests (`T2`: 12/12 PASS) is complete. Live Docker runtime qualification (`IT01`–`IT17`, `NET01`–`NET04`) and independent remote VM verification (`NET03`) remain explicitly **BLOCKED** pending an execution host with available Docker volume storage and a second client VM. See [KIQ_PR01_REVIEW_FIX_REPORT.md](KIQ_PR01_REVIEW_FIX_REPORT.md) for the complete review remediation evidence.
