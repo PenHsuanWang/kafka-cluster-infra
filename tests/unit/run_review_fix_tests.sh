@@ -259,9 +259,11 @@ fi
 # ==============================================================================
 R03_DIR="${TMP_BASE}/r03"
 R03_LOG="${R03_DIR}/docker.log"
+export KIQ_STATE_DIR="${TMP_BASE}/kiq_state"
 make_mock_bin "$R03_DIR" "docker" '
 printf "%s\n" "$*" >> "'"${R03_LOG}"'"
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
+if [ "$1" = "info" ] && [[ "$*" == *"{{.ID}}"* ]]; then echo "daemon-r03"; exit 0; fi
 if [ "$1" = "ps" ]; then
     case "${MOCK_R03_SCENARIO:-}" in
         cross_dir)
@@ -443,7 +445,11 @@ fi
 R04_DIR="${TMP_BASE}/r04"
 make_mock_bin "$R04_DIR" "docker" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
-if [ "$1" = "info" ]; then echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu"; exit 0; fi
+if [ "$1" = "info" ]; then
+    [[ "$*" == *"{{.ID}}"* ]] && { echo "daemon-r04"; exit 0; }
+    echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu"
+    exit 0
+fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "default"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
 if [ "$1" = "image" ]; then exit 0; fi

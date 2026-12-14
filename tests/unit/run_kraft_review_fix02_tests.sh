@@ -976,6 +976,348 @@ else
     fail_test "KRF2_R12_5" "Runner did not fail KI10 on swapped same-sum partition offsets (rc=${r12_e2e_rc})"
 fi
 
+# ==============================================================================
+# F01 — Cross-Runtime Lifecycle Serialization (2 tests)
+# ==============================================================================
+F01_DIR="${TMP_BASE}/f01"
+F01_STATE="${TMP_BASE}/f01_state"
+F01_LOG="${F01_DIR}/docker.log"
+mkdir -p "$F01_DIR" "$F01_STATE"
+
+make_mock_bin "$F01_DIR" "inspect-f01" '
+vol="$1"
+case "$vol" in
+    *_kraft-controller-1-metadata) nid=101 ;;
+    *_kraft-controller-2-metadata) nid=102 ;;
+    *_kraft-controller-3-metadata) nid=103 ;;
+    *_kraft-broker-1-data) nid=1 ;;
+    *_kraft-broker-2-data) nid=2 ;;
+    *_kraft-broker-3-data) nid=3 ;;
+esac
+printf "FORMATTED|AbCdEfGhIjKlMnOpQrStUv|%s|1\n" "$nid"
+'
+
+make_mock_bin "$F01_DIR" "docker" '
+printf "RT=%s %s\n" "${KAFKA_RUNTIME:-unset}" "$*" >> "'"${F01_LOG}"'"
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "desktop-linux"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
+if [ "$1" = "info" ]; then
+    [[ "$*" == *"{{.ID}}"* ]] && { echo "daemon-f01"; exit 0; }
+    echo "linux|aarch64|8|17179869184|/var/lib/docker|overlay2|Docker Desktop"
+    exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 0; fi
+if [ "$1" = "run" ] && [[ "$*" == *"--entrypoint df"* ]]; then
+    printf "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 104857600 10485760 94371840 10%% /var/lib/kafka/data\n"
+    exit 0
+fi
+if [ "$1" = "network" ] && [ "$2" = "ls" ]; then exit 0; fi
+if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
+    case "${MOCK_F01_VOLS:-none}" in
+        kraft)
+            for k in kraft-controller-1-metadata kraft-controller-2-metadata kraft-controller-3-metadata kraft-broker-1-data kraft-broker-2-data kraft-broker-3-data; do
+                echo "f01-kraft-proj_${k}"
+            done ;;
+        zk)
+            echo "f01-zk-proj_zookeeper-1-data"
+            echo "f01-zk-proj_kafka-1-data" ;;
+    esac
+    exit 0
+fi
+if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+    vol="${@: -1}"
+    fmt="$4"
+    if [[ "$vol" == f01-kraft-proj_* ]]; then
+        vk="${vol#f01-kraft-proj_}"
+        [[ "$fmt" == *"|"* ]] && echo "f01-kraft-proj|${vk}|'"${REPO_ROOT}"'|kraft" || echo "'"${REPO_ROOT}"'"
+    else
+        vk="${vol#f01-zk-proj_}"
+        [[ "$fmt" == *"|"* ]] && echo "f01-zk-proj|${vk}|'"${REPO_ROOT}"'|zookeeper" || echo "'"${REPO_ROOT}"'"
+    fi
+    exit 0
+fi
+if [ "$1" = "ps" ]; then
+    for a in "$@"; do
+        if [[ "$a" == volume=* ]]; then exit 0; fi
+        if [[ "$a" == *"com.kiq.runtime"* ]]; then
+            case "${MOCK_F01_PS:-none}" in
+                kraft) echo "c1|'"${REPO_ROOT}"'|kafka-controller-1|kraft|'"${REPO_ROOT}"'/docker-compose.kraft.yml" ;;
+                zk) echo "z1|'"${REPO_ROOT}"'|zookeeper-1|zookeeper|'"${REPO_ROOT}"'/docker-compose.yml" ;;
+            esac
+            exit 0
+        fi
+        if [[ "$a" == *"{{.Label \"com.docker.compose.service\"}}|{{.State}}"* ]]; then
+            if [ "${MOCK_F01_PS:-none}" = "zk" ]; then
+                printf "zookeeper-1|running|Up 10s (healthy)|z1\nzookeeper-2|running|Up 10s (healthy)|z2\nzookeeper-3|running|Up 10s (healthy)|z3\n"
+                printf "kafka-1|running|Up 10s (healthy)|b1\nkafka-2|running|Up 10s (healthy)|b2\nkafka-3|running|Up 10s (healthy)|b3\n"
+            elif [ "${MOCK_F01_PS:-none}" = "kraft" ]; then
+                printf "kafka-controller-1|running|Up 10s (healthy)|c1\nkafka-controller-2|running|Up 10s (healthy)|c2\nkafka-controller-3|running|Up 10s (healthy)|c3\n"
+                printf "kafka-1|running|Up 10s (healthy)|b1\nkafka-2|running|Up 10s (healthy)|b2\nkafka-3|running|Up 10s (healthy)|b3\n"
+            fi
+            exit 0
+        fi
+    done
+    exit 0
+fi
+if [ "$1" = "compose" ]; then
+    case "$*" in
+        *" up -d zookeeper-1"*)
+            if [ "${MOCK_F01_SLOW_ZK:-0}" = "1" ]; then
+                touch "'"${F01_DIR}"'/zk_holding_lock"
+                sleep 3
+            fi
+            exit 0 ;;
+        *" up -d kafka-controller-1"*)
+            if [ "${MOCK_F01_SLOW_KRAFT:-0}" = "1" ]; then
+                touch "'"${F01_DIR}"'/kraft_holding_lock"
+                sleep 3
+            fi
+            exit 0 ;;
+        *"config --quiet"*|*" stop "*|*" up -d "*|*" down"*|*" restart"*) exit 0 ;;
+        *"exec -T zookeeper-1"*) printf "Mode: leader\n"; exit 0 ;;
+        *"exec -T zookeeper-2"*|*"exec -T zookeeper-3"*) printf "Mode: follower\n"; exit 0 ;;
+        *"kafka-metadata-quorum"*"describe --status"*)
+            printf "ClusterId: AbCdEfGhIjKlMnOpQrStUv\nLeaderId: 101\nLeaderEpoch: 2\nHighWatermark: 10\nMaxFollowerLag: 0\nMaxFollowerLagTimeMs: 0\nCurrentVoters: [101, 102, 103]\n"; exit 0 ;;
+        *"kafka-metadata-quorum"*"describe --replication"*)
+            printf "NodeId DirectoryId LogEndOffset Lag LastFetchTimestamp LastCaughtUpTimestamp Status\n"
+            printf "101 d1 10 0 1731400000000 1731400000000 Leader\n102 d2 10 0 1731400000000 1731400000000 Follower\n103 d3 10 0 1731400000000 1731400000000 Follower\n"; exit 0 ;;
+        *"kafka-broker-api-versions"*)
+            printf "kafka-1:19092 (id: 1 rack: rack-1) -> (ApiVersion)\nkafka-2:19093 (id: 2 rack: rack-2) -> (ApiVersion)\nkafka-3:19094 (id: 3 rack: rack-3) -> (ApiVersion)\n"; exit 0 ;;
+        *"kafka-cluster cluster-id"*) printf "Cluster ID: AbCdEfGhIjKlMnOpQrStUv\n"; exit 0 ;;
+        *"kafka-topics"*"--list"*|*"--create"*|*"--delete"*|*"--under-"*|*"--unavailable-"*) exit 0 ;;
+        *"kafka-topics"*"--describe"*)
+            t_name="$(echo "$*" | awk "{for(i=1;i<=NF;i++) if(\$i==\"--topic\"){print \$(i+1); exit}}")"
+            printf "Topic: %s TopicId: x PartitionCount: 3 ReplicationFactor: 3 Configs: min.insync.replicas=2\n" "$t_name"
+            printf "Topic: %s Partition: 0 Leader: 1 Replicas: 1,2,3 Isr: 1,2,3\nTopic: %s Partition: 1 Leader: 2 Replicas: 2,3,1 Isr: 2,3,1\nTopic: %s Partition: 2 Leader: 3 Replicas: 3,1,2 Isr: 3,1,2\n" "$t_name" "$t_name" "$t_name"
+            exit 0 ;;
+        *"kafka-console-producer"*) cat > "'"${F01_DIR}"'/last_msg"; exit 0 ;;
+        *"kafka-console-consumer"*) cat "'"${F01_DIR}"'/last_msg"; exit 0 ;;
+        *"kafka-consumer-groups"*) exit 0 ;;
+        *"df -Ph"*) printf "Filesystem Size Used Avail Use%% Mounted on\n/dev/vda1 100G 10G 90G 10%% /var/lib/kafka/data\n"; exit 0 ;;
+    esac
+fi
+exit 0
+'
+
+# KRF2_F01_1: Simultaneous ZooKeeper and KRaft startup against the same Compose project cannot both mutate
+# Direction A: ZooKeeper holds lock -> concurrent KRaft start rejected before any KRaft up -d
+rm -f "${F01_DIR}/zk_holding_lock"
+: > "$F01_LOG"
+MOCK_F01_SLOW_ZK=1 MOCK_F01_PS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f01-shared" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    "${REPO_ROOT}/scripts/start-cluster.sh" --core-only >/dev/null 2>&1 &
+zk_bg_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -f "${F01_DIR}/zk_holding_lock" ] && break
+    sleep 0.2
+done
+f01_kraft_rc=0
+f01_kraft_out=""
+f01_kraft_out="$(KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f01-shared" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    "${REPO_ROOT}/scripts/start-cluster.sh" --core-only 2>&1)" || f01_kraft_rc=$?
+wait "$zk_bg_pid" || true
+
+# Direction B: KRaft holds lock -> concurrent ZooKeeper start rejected before any ZooKeeper up -d
+mkdir -p "${F01_STATE}/identities/daemon-f01"
+cat > "${F01_STATE}/identities/daemon-f01/f01-kraft-proj.json" <<EOF
+{"schema_version":1,"runtime_mode":"kraft","docker_daemon_id":"daemon-f01","project":"f01-kraft-proj","repo_root":"${REPO_ROOT}","cluster_id":"AbCdEfGhIjKlMnOpQrStUv","initialized":true}
+EOF
+rm -f "${F01_DIR}/kraft_holding_lock"
+F01_LOG_B="${F01_DIR}/docker_b.log"
+: > "$F01_LOG"
+MOCK_F01_SLOW_KRAFT=1 MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    KIQ_KRAFT_STORAGE_INSPECT_CMD="${F01_DIR}/inspect-f01" \
+    KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f01-kraft-proj" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    "${REPO_ROOT}/scripts/start-cluster.sh" --core-only >/dev/null 2>&1 &
+kr_bg_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -f "${F01_DIR}/kraft_holding_lock" ] && break
+    sleep 0.2
+done
+f01_zk_rc=0
+f01_zk_out=""
+f01_zk_out="$(KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f01-kraft-proj" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    "${REPO_ROOT}/scripts/start-cluster.sh" --core-only 2>&1)" || f01_zk_rc=$?
+cp "$F01_LOG" "$F01_LOG_B"
+wait "$kr_bg_pid" || true
+
+if [ -f "${F01_DIR}/zk_holding_lock" ] && [ "$f01_kraft_rc" -ne 0 ] && \
+   printf "%s" "$f01_kraft_out" | grep -q "lifecycle/initialization lock already held" && \
+   [ -f "${F01_DIR}/kraft_holding_lock" ] && [ "$f01_zk_rc" -ne 0 ] && \
+   printf "%s" "$f01_zk_out" | grep -q "lifecycle/initialization lock already held" && \
+   ! grep -q "RT=zookeeper .*up -d" "$F01_LOG_B" && \
+   [ ! -e "${F01_STATE}/identities/daemon-f01/f01-shared.init.lock" ] && \
+   [ ! -e "${F01_STATE}/identities/daemon-f01/f01-kraft-proj.init.lock" ]; then
+    pass_test "KRF2_F01_1" "Simultaneous ZooKeeper and KRaft startup against same project serialized in both directions (zero dual mutation)"
+else
+    fail_test "KRF2_F01_1" "Cross-runtime startup serialization failed (kraft_rc=${f01_kraft_rc}, zk_rc=${f01_zk_rc})"
+fi
+
+# KRF2_F01_2: Conflicting cross-mode down and purge operations rejected (both under lock contention and under ownership guard)
+f01_2_ok=true
+: > "$F01_LOG"
+# ZooKeeper down & purge against KRaft project (under lock -> cross-mode ownership rejection, zero mutations)
+MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f01-kraft-proj" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" down >/dev/null 2>&1 && f01_2_ok=false
+MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f01-kraft-proj" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "f01-kraft-proj" >/dev/null 2>&1 && f01_2_ok=false
+# KRaft down & purge against ZooKeeper project (under lock -> cross-mode ownership rejection, zero mutations)
+MOCK_F01_PS=zk MOCK_F01_VOLS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f01-zk-proj" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" down >/dev/null 2>&1 && f01_2_ok=false
+MOCK_F01_PS=zk MOCK_F01_VOLS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f01-zk-proj" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "f01-zk-proj" >/dev/null 2>&1 && f01_2_ok=false
+grep -Eq " down|volume rm" "$F01_LOG" && f01_2_ok=false
+[ ! -e "${F01_STATE}/identities/daemon-f01/f01-kraft-proj.init.lock" ] || f01_2_ok=false
+[ ! -e "${F01_STATE}/identities/daemon-f01/f01-zk-proj.init.lock" ] || f01_2_ok=false
+if [ "$f01_2_ok" = "true" ]; then
+    pass_test "KRF2_F01_2" "Conflicting cross-mode down and purge rejected in both directions under lifecycle lock (zero mutations)"
+else
+    fail_test "KRF2_F01_2" "Cross-mode down/purge allowed mutation or leaked lifecycle lock"
+fi
+
+# ==============================================================================
+# F02 — Core-Only Restart Makefile Interface (1 comprehensive test)
+# ==============================================================================
+F02_DIR="${TMP_BASE}/f02"
+F02_STATE="${TMP_BASE}/f02_state"
+F02_LOG="${F02_DIR}/docker.log"
+mkdir -p "$F02_DIR" "${F02_STATE}/identities/daemon-f02"
+cat > "${F02_STATE}/identities/daemon-f02/f02-proj.json" <<EOF
+{"schema_version":1,"runtime_mode":"kraft","docker_daemon_id":"daemon-f02","project":"f02-proj","repo_root":"${REPO_ROOT}","cluster_id":"AbCdEfGhIjKlMnOpQrStUv","initialized":true}
+EOF
+
+make_mock_bin "$F02_DIR" "docker" '
+printf "%s\n" "$*" >> "'"${F02_LOG}"'"
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "desktop-linux"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
+if [ "$1" = "info" ]; then
+    [[ "$*" == *"{{.ID}}"* ]] && { echo "daemon-f02"; exit 0; }
+    echo "linux|aarch64|8|17179869184|/var/lib/docker|overlay2|Docker Desktop"
+    exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    if [ "${MOCK_F02_MISSING_AUX:-1}" = "1" ] && { [[ "$3" == *"kafka-ui"* ]] || [[ "$3" == *"jmx-exporter"* ]]; }; then
+        exit 1
+    fi
+    exit 0
+fi
+if [ "$1" = "manifest" ]; then exit 1; fi
+if [ "$1" = "run" ] && [[ "$*" == *"--entrypoint df"* ]]; then
+    printf "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 104857600 10485760 94371840 10%% /var/lib/kafka/data\n"
+    exit 0
+fi
+if [ "$1" = "network" ] && [ "$2" = "ls" ]; then exit 0; fi
+if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
+    if [ "${MOCK_F02_MODE:-kraft}" = "kraft" ]; then
+        for k in kraft-controller-1-metadata kraft-controller-2-metadata kraft-controller-3-metadata kraft-broker-1-data kraft-broker-2-data kraft-broker-3-data; do
+            echo "f02-proj_${k}"
+        done
+    fi
+    exit 0
+fi
+if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+    vol="${@: -1}"
+    vk="${vol#f02-proj_}"
+    fmt="$4"
+    [[ "$fmt" == *"|"* ]] && echo "f02-proj|${vk}|'"${REPO_ROOT}"'|kraft" || echo "'"${REPO_ROOT}"'"
+    exit 0
+fi
+if [ "$1" = "ps" ]; then
+    for a in "$@"; do
+        if [[ "$a" == *"com.kiq.runtime"* ]]; then
+            if [ "${MOCK_F02_MODE:-kraft}" = "kraft" ]; then
+                echo "c1|'"${REPO_ROOT}"'|kafka-controller-1|kraft|'"${REPO_ROOT}"'/docker-compose.kraft.yml"
+            else
+                echo "z1|'"${REPO_ROOT}"'|zookeeper-1|zookeeper|'"${REPO_ROOT}"'/docker-compose.yml"
+            fi
+            exit 0
+        fi
+        if [[ "$a" == *"{{.Label \"com.docker.compose.service\"}}|{{.State}}"* ]]; then
+            printf "kafka-controller-1|running|Up 10s (healthy)|c1\nkafka-controller-2|running|Up 10s (healthy)|c2\nkafka-controller-3|running|Up 10s (healthy)|c3\n"
+            printf "kafka-1|running|Up 10s (healthy)|b1\nkafka-2|running|Up 10s (healthy)|b2\nkafka-3|running|Up 10s (healthy)|b3\n"
+            exit 0
+        fi
+    done
+    exit 0
+fi
+if [ "$1" = "compose" ]; then
+    case "$*" in
+        *"config --quiet"*|*" stop "*|*" up -d "*|*" restart"*) exit 0 ;;
+        *"kafka-metadata-quorum"*"describe --status"*)
+            printf "ClusterId: AbCdEfGhIjKlMnOpQrStUv\nLeaderId: 101\nLeaderEpoch: 2\nHighWatermark: 10\nMaxFollowerLag: 0\nMaxFollowerLagTimeMs: 0\nCurrentVoters: [101, 102, 103]\n"; exit 0 ;;
+        *"kafka-metadata-quorum"*"describe --replication"*)
+            printf "NodeId DirectoryId LogEndOffset Lag LastFetchTimestamp LastCaughtUpTimestamp Status\n"
+            printf "101 d1 10 0 1731400000000 1731400000000 Leader\n102 d2 10 0 1731400000000 1731400000000 Follower\n103 d3 10 0 1731400000000 1731400000000 Follower\n"; exit 0 ;;
+        *"kafka-broker-api-versions"*)
+            printf "kafka-1:19092 (id: 1 rack: rack-1) -> (ApiVersion)\nkafka-2:19093 (id: 2 rack: rack-2) -> (ApiVersion)\nkafka-3:19094 (id: 3 rack: rack-3) -> (ApiVersion)\n"; exit 0 ;;
+        *"kafka-cluster cluster-id"*) printf "Cluster ID: AbCdEfGhIjKlMnOpQrStUv\n"; exit 0 ;;
+        *"kafka-topics"*"--list"*|*"--create"*|*"--delete"*|*"--under-"*|*"--unavailable-"*) exit 0 ;;
+        *"kafka-topics"*"--describe"*)
+            t_name="$(echo "$*" | awk "{for(i=1;i<=NF;i++) if(\$i==\"--topic\"){print \$(i+1); exit}}")"
+            printf "Topic: %s TopicId: x PartitionCount: 3 ReplicationFactor: 3 Configs: min.insync.replicas=2\n" "$t_name"
+            printf "Topic: %s Partition: 0 Leader: 1 Replicas: 1,2,3 Isr: 1,2,3\nTopic: %s Partition: 1 Leader: 2 Replicas: 2,3,1 Isr: 2,3,1\nTopic: %s Partition: 2 Leader: 3 Replicas: 3,1,2 Isr: 3,1,2\n" "$t_name" "$t_name" "$t_name"
+            exit 0 ;;
+        *"kafka-console-producer"*) cat > "'"${F02_DIR}"'/last_msg"; exit 0 ;;
+        *"kafka-console-consumer"*) cat "'"${F02_DIR}"'/last_msg"; exit 0 ;;
+        *"kafka-consumer-groups"*) exit 0 ;;
+        *"df -Ph"*) printf "Filesystem Size Used Avail Use%% Mounted on\n/dev/vda1 100G 10G 90G 10%% /var/lib/kafka/data\n"; exit 0 ;;
+    esac
+fi
+exit 0
+'
+
+f02_ok=true
+# 1. Explicit `make restart-core` in KRaft succeeds even when kafka-ui & jmx-exporter images are unavailable and never starts aux
+: > "$F02_LOG"
+MOCK_F02_MISSING_AUX=1 KIQ_DOCKER_BIN="${F02_DIR}/docker" KIQ_STATE_DIR="$F02_STATE" \
+    KIQ_KRAFT_STORAGE_INSPECT_CMD="${F01_DIR}/inspect-f01" \
+    KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f02-proj" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    make -s -C "$REPO_ROOT" restart-core >/dev/null 2>&1 || f02_ok=false
+grep -Eq "up -d .*kafka-ui|up -d .*jmx-exporter|stop .*kafka-ui|stop .*jmx-exporter" "$F02_LOG" && f02_ok=false
+grep -q "up -d kafka-controller-1 kafka-controller-2 kafka-controller-3" "$F02_LOG" || f02_ok=false
+
+# 2. `CORE_ONLY=true make restart` also propagates core-only intent
+: > "$F02_LOG"
+MOCK_F02_MISSING_AUX=1 KIQ_DOCKER_BIN="${F02_DIR}/docker" KIQ_STATE_DIR="$F02_STATE" \
+    KIQ_KRAFT_STORAGE_INSPECT_CMD="${F01_DIR}/inspect-f01" \
+    KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f02-proj" CORE_ONLY=true PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    make -s -C "$REPO_ROOT" restart >/dev/null 2>&1 || f02_ok=false
+grep -Eq "up -d .*kafka-ui|up -d .*jmx-exporter" "$F02_LOG" && f02_ok=false
+
+# 3. Existing full `make restart` still requires aux images (fails when missing) and reconciles aux when present
+MOCK_F02_MISSING_AUX=1 KIQ_DOCKER_BIN="${F02_DIR}/docker" KIQ_STATE_DIR="$F02_STATE" \
+    KIQ_KRAFT_STORAGE_INSPECT_CMD="${F01_DIR}/inspect-f01" \
+    KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f02-proj" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    make -s -C "$REPO_ROOT" restart >/dev/null 2>&1 && f02_ok=false
+: > "$F02_LOG"
+MOCK_F02_MISSING_AUX=0 KIQ_DOCKER_BIN="${F02_DIR}/docker" KIQ_STATE_DIR="$F02_STATE" \
+    KIQ_KRAFT_STORAGE_INSPECT_CMD="${F01_DIR}/inspect-f01" \
+    KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f02-proj" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    make -s -C "$REPO_ROOT" restart >/dev/null 2>&1 || f02_ok=false
+grep -q "up -d kafka-ui jmx-exporter" "$F02_LOG" || f02_ok=false
+
+# 4. ZooKeeper `make restart-core` restarts ONLY core ZK+Kafka services (never aux)
+: > "$F02_LOG"
+MOCK_F02_MODE=zk KIQ_DOCKER_BIN="${F02_DIR}/docker" KIQ_STATE_DIR="$F02_STATE" \
+    KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f02-zk" \
+    make -s -C "$REPO_ROOT" restart-core >/dev/null 2>&1 || f02_ok=false
+grep -q "restart zookeeper-1 zookeeper-2 zookeeper-3 kafka-1 kafka-2 kafka-3" "$F02_LOG" || f02_ok=false
+grep -Eq "restart.*(kafka-ui|jmx-exporter)" "$F02_LOG" && f02_ok=false
+
+if [ "$f02_ok" = "true" ]; then
+    pass_test "KRF2_F02_1" "Makefile restart-core & CORE_ONLY=true propagate core-only intent while preserving full make restart"
+else
+    fail_test "KRF2_F02_1" "Makefile core-only restart propagation or full restart preservation failed"
+fi
+
 printf "\nKIQ-PR02-FIX02 Lifecycle Safety Closure Summary: passed=%d failed=%d\n" "$PASS_COUNT" "$FAIL_COUNT"
 if [ "$FAIL_COUNT" -gt 0 ]; then
     exit 1
