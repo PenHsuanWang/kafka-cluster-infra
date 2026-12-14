@@ -1,8 +1,7 @@
-# Kafka Cluster - Complete Developer Guide
+# Kafka Cluster - Developer Guide (KIQ-PR01 Hardened Baseline)
 
-> **For:** Software Engineers, Application Developers  
-> **Version:** 2.0  
-> **Last Updated:** 2025-10-30
+> **For:** Software Engineers, Application Developers
+> **Qualification Scope:** Isolated development and integration-test infrastructure (Confluent Platform `7.5.0`, PLAINTEXT listeners; TLS/SASL/ACL planned in KIQ-PR03)
 
 ---
 
@@ -23,39 +22,42 @@
 
 ### Prerequisites
 
-1. **Cluster Running:**
+1. **Cluster Running & Healthy:**
    ```bash
-   # Verify cluster is up
-   docker-compose ps
-   # All services should show "Up (healthy)"
+   # Verify cluster health (0=HEALTHY, 1=DEGRADED/UNHEALTHY, 2=UNKNOWN)
+   make health
+   make readiness
    ```
 
 2. **Connection Details:**
-   - **From host machine:** `localhost:9092,localhost:9093,localhost:9094`
-   - **From Docker network:** `kafka-1:19092,kafka-2:19093,kafka-3:19094`
-   - **From external network:** Update `EXTERNAL_HOST` in `.env`
+   - **From local host machine:** `localhost:9092,localhost:9093,localhost:9094` (bound to `127.0.0.1` by default)
+   - **From Docker network (`<COMPOSE_PROJECT_NAME>_kafka-network`):** `kafka-1:19092,kafka-2:19093,kafka-3:19094`
+   - **From external VM (trusted network only):** Configure `EXTERNAL_KAFKA_1_HOST`, `EXTERNAL_KAFKA_2_HOST`, `EXTERNAL_KAFKA_3_HOST` (never `0.0.0.0`) and `KAFKA_EXTERNAL_BIND_ADDRESS` in `.env` or an explicit `ENV_FILE`.
 
-3. **Test Connectivity:**
+3. **Test Connectivity (Real Kafka Protocol, not TCP alone):**
    ```bash
-   telnet localhost 9092
-   # Should connect successfully
+   ./scripts/readiness-probe.sh --mode internal
+   # Or from an independent container on the Docker network:
+   ./scripts/readiness-probe.sh --mode docker-net
    ```
 
 ### 5-Minute Example
 
-**Create a test topic:**
+**Create a test topic (project-scoped Compose exec):**
 ```bash
-docker exec kafka-1 kafka-topics --create \
+./scripts/compose.sh exec -T kafka-1 kafka-topics --create \
   --topic quickstart-events \
   --partitions 3 \
   --replication-factor 3 \
+  --config min.insync.replicas=2 \
   --bootstrap-server kafka-1:19092
 ```
 
 **Send a message:**
 ```bash
-echo "key:value" | docker exec -i kafka-1 \
+echo "key:value" | ./scripts/compose.sh exec -T kafka-1 \
   kafka-console-producer --topic quickstart-events \
+  --producer-property acks=all \
   --property "parse.key=true" \
   --property "key.separator=:" \
   --bootstrap-server kafka-1:19092
@@ -63,9 +65,10 @@ echo "key:value" | docker exec -i kafka-1 \
 
 **Receive messages:**
 ```bash
-docker exec kafka-1 kafka-console-consumer \
+./scripts/compose.sh exec -T kafka-1 kafka-console-consumer \
   --topic quickstart-events \
   --from-beginning \
+  --max-messages 1 \
   --property print.key=true \
   --property key.separator=: \
   --bootstrap-server kafka-1:19092
@@ -87,10 +90,11 @@ bootstrap.servers=localhost:9092,localhost:9093,localhost:9094
 bootstrap.servers=kafka-1:19092,kafka-2:19093,kafka-3:19094
 ```
 
-**Production (from external network):**
+**Remote VM / Trusted Private Network (PLAINTEXT — not for untrusted networks):**
 ```properties
-# Update EXTERNAL_HOST in .env first
-bootstrap.servers=<external-ip>:9092,<external-ip>:9093,<external-ip>:9094
+# Configure EXTERNAL_KAFKA_1_HOST, EXTERNAL_KAFKA_2_HOST, EXTERNAL_KAFKA_3_HOST
+# and KAFKA_EXTERNAL_BIND_ADDRESS before starting the cluster.
+bootstrap.servers=<broker1-host>:9092,<broker2-host>:9093,<broker3-host>:9094
 ```
 
 ### Client IDs

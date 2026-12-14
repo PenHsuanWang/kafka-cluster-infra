@@ -1,8 +1,8 @@
-# Kafka Cluster - Complete User Guide
+# Kafka Cluster - Operations & User Guide (KIQ-PR01 Hardened Baseline)
 
-> **For:** System Administrators, DevOps Engineers, QA Engineers  
-> **Version:** 2.0  
-> **Last Updated:** 2025-10-30
+> **For:** System Administrators, DevOps Engineers, QA Engineers
+> **Qualification Scope:** Isolated development and integration-test infrastructure (Confluent Platform `7.5.0`, ZooKeeper mode)
+> **Security Notice:** Listeners use unencrypted/unauthenticated **PLAINTEXT**. Do **not** declare this baseline production-ready or expose it to untrusted networks. TLS/SASL/ACL hardening belongs to **KIQ-PR03**.
 
 ---
 
@@ -23,38 +23,39 @@
 
 ### Architecture
 
-This is a production-ready Apache Kafka cluster featuring:
+This is a hardened development and integration-test Apache Kafka cluster featuring:
 
-- **3 ZooKeeper nodes** (ensemble mode) for coordination
-- **3 Kafka brokers** with rack-aware replica placement
-- **Replication Factor:** 3 (high availability)
-- **Min In-Sync Replicas:** 2 (data durability)
-- **Target Throughput:** ~100 MB/s (1,000 msgs/sec @ 100KB)
-- **Kafka UI** for web-based management
-- **JMX monitoring** on all brokers
-
-### Key Features
-
-✅ **High Availability** - Survives single broker failure  
-✅ **Data Durability** - Triple replication with min ISR = 2  
-✅ **Fault Tolerance** - Rack-aware placement  
-✅ **Performance** - Optimized for 100 MB/s throughput  
-✅ **Monitoring** - Built-in UI + JMX metrics  
-✅ **Production Ready** - Stress tested with 100K+ messages
+- **3 ZooKeeper nodes** (`zookeeper-1..3`) in ensemble mode for coordination (`confluentinc/cp-zookeeper:7.5.0`)
+- **3 Kafka brokers** (`kafka-1..3`) with rack-aware replica placement (`confluentinc/cp-kafka:7.5.0`)
+- **Durability baseline:** Replication Factor `3`, `min.insync.replicas = 2`, internal topic RF `3`, `auto.create.topics.enable = false`
+- **Auxiliary services (pinned versions, optional observability):**
+  - **Kafka UI** (`provectuslabs/kafka-ui:v0.7.2`) on `http://127.0.0.1:8080`
+  - **JMX Exporter** (`bitnamilegacy/jmx-exporter:1.4.0`) on `http://127.0.0.1:5556/metrics`
+- **Deferred work:** `docker-compose.kraft.yml` (KRaft) belongs to **KIQ-PR02**; TLS/SASL/ACL and environment isolation belong to **KIQ-PR03**; full observability/alerting belongs to **KIQ-PR04**.
 
 ### Prerequisites
 
-**System Requirements:**
-- **CPU:** 8+ cores recommended
-- **RAM:** 24 GB minimum (8GB per broker)
-- **Disk:** 100 GB minimum (SSD/NVMe recommended)
-- **Network:** 1 Gbps minimum
+**Resource Profiles (`config/profiles/`):**
+- `local-dev` (default): `1G` broker heap (`2G` container limit) — suggested 8–12 GiB Docker RAM
+- `integration`: `2G` broker heap (`3584M` container limit) — suggested 16–24 GiB Docker RAM
+- `performance`: `4G` broker heap (`6G` container limit) — suggested 32–64 GiB Docker RAM
+- `legacy-8g`: `8G` broker heap (`10G` container limit) — historical baseline, suggested 40–64 GiB Docker RAM
 
 **Software Requirements:**
 ```bash
-docker --version          # ≥ 20.10
-docker-compose --version  # ≥ 2.0
+docker --version          # >= 20.10
+docker compose version    # >= 2.0 (preferred; legacy docker-compose v2+ fallback only, v1 rejected)
+python3 --version         # >= 3.10 (standard library only)
 ```
+
+### Configuration Contract & Override Precedence
+
+Configuration files are parsed safely without shell execution (`scripts/lib/runtime.sh`). Precedence from highest to lowest:
+1. Shell environment variables (e.g. `KAFKA_HEAP_SIZE=2G KAFKA_MEMORY_LIMIT=4G make start`)
+2. Explicit `ENV_FILE=/path/to/custom.env`
+3. Named resource preset `PROFILE=local-dev|integration|performance|legacy-8g`
+4. Repository root `.env` (documented in `.env.example`)
+5. Fallback defaults in `docker-compose.yml`
 
 ---
 
@@ -62,46 +63,42 @@ docker-compose --version  # ≥ 2.0
 
 ### Quick Start (3 Steps)
 
-#### 1. Start the Cluster
+#### 1. Preflight & Start the Cluster
 
 ```bash
-# Option 1: Using start script (recommended)
-./scripts/start-cluster.sh
+# Run preflight checks (config, daemon, memory, Docker daemon storage, ports, subnet)
+make preflight
 
-# Option 2: Using make command
+# Start cluster (11-stage fail-closed workflow: preflight, ZK quorum, broker registration,
+# strict health qualification, and bounded E2E readiness probe)
 make start
 
-# Option 3: Using docker-compose directly
-docker-compose up -d
+# Or with a named resource profile
+PROFILE=integration make start
 ```
 
-The start script will:
-- Start all 3 ZooKeeper nodes
-- Start all 3 Kafka brokers
-- Start Kafka UI
-- Run health checks
-- Display access information
+The start script executes 11 bounded stages and returns nonzero without printing a success banner if any stage fails or times out. Existing persistent data volumes and diagnostic logs are always preserved on failure.
 
-#### 2. Verify Cluster Health
+#### 2. Verify Strict Cluster Health & Readiness
 
 ```bash
-# Run comprehensive health check
+# Strict health qualification (exit 0=HEALTHY, 1=DEGRADED/UNHEALTHY, 2=UNKNOWN)
 make health
 
-# Or use the script directly
-./scripts/health-check.sh
+# Machine-readable JSON health report
+./scripts/health-check.sh --json
+
+# Bounded end-to-end produce/consume readiness probe
+make readiness
 ```
 
-Expected output:
-```
-✓ ZooKeeper-1: OK
-✓ ZooKeeper-2: OK
-✓ ZooKeeper-3: OK
-✓ Kafka-1: OK (listening on port 19092)
-✓ Kafka-2: OK (listening on port 19093)
-✓ Kafka-3: OK (listening on port 19094)
-✓ No under-replicated partitions
-```
+Health states:
+- `HEALTHY` (exit `0`): All 3 ZooKeeper voting nodes (1 leader + 2 followers), all 3 brokers registered with consistent Cluster ID, 0 offline partitions, 0 under-min-ISR partitions, 0 under-replicated partitions.
+- `DEGRADED` (exit `1`): Strict baseline violated (e.g., 1 broker stopped or under-replicated partitions > 0).
+- `UNHEALTHY` (exit `1`): Core quorum or data-plane failure (no ZK quorum, 0 brokers reachable, offline or under-min-ISR partitions, cluster ID conflict).
+- `UNKNOWN` (exit `2`): Configuration error, Docker unreachable, or diagnostic command failure (never converted to a false zero).
+
+Auxiliary services (`kafka-ui`, `jmx-exporter`) are reported separately from core Kafka data-plane health.
 
 #### 3. Access Kafka UI
 
@@ -133,22 +130,26 @@ You'll see:
 
 ### Common Operations
 
-#### Start/Stop Cluster
+#### Start, Stop, Restart, Down, and Guarded Purge
 
 ```bash
-# Start cluster
+# Start or reconcile cluster (idempotent, non-destructive)
 make start
-# OR
-./scripts/start-cluster.sh
 
-# Stop cluster gracefully
+# Stop containers gracefully (non-interactive; preserves containers and volumes)
 make stop
-# OR
-./scripts/stop-cluster.sh
 
-# Restart cluster
+# Restart containers without deleting persistent volumes
 make restart
+
+# Remove project containers and network while preserving persistent data volumes
+make down
+
+# Destructively delete ONLY verified project-owned persistent volumes
+make purge CONFIRM_PROJECT=kafka-prod-cluster
 ```
+
+> **Data Safety:** `make clean` no longer silently deletes volumes; it is a guarded alias for `make purge` and requires `CONFIRM_PROJECT=<exact-COMPOSE_PROJECT_NAME>`. External or unrelated volumes are never targeted.
 
 #### View Status
 
@@ -180,16 +181,19 @@ docker logs -f kafka-1
 
 ### Topic Management
 
-#### Create Topics
+#### Create & Verify Topics (Drift Detection)
 
 ```bash
-# Create sample topics
+# Create missing baseline topics and verify partition count, RF, and configs
 make topics
 # OR
 ./scripts/create-topics.sh
 
-# Create custom topic
-docker exec kafka-1 kafka-topics --create \
+# Verify existing topics without creating any new ones
+./scripts/create-topics.sh --verify-only
+
+# Create a custom topic using project-scoped Compose exec
+./scripts/compose.sh exec -T kafka-1 kafka-topics --create \
   --topic my-topic \
   --partitions 12 \
   --replication-factor 3 \
@@ -197,6 +201,8 @@ docker exec kafka-1 kafka-topics --create \
   --config compression.type=lz4 \
   --bootstrap-server kafka-1:19092
 ```
+
+If an existing baseline topic differs in partition count, replication factor, or required configuration (`min.insync.replicas`, `compression.type`, `retention.ms`, `cleanup.policy`, etc.), `./scripts/create-topics.sh` fails with explicit drift diagnostics and **never** automatically deletes, recreates, or alters existing topics.
 
 #### List Topics
 
@@ -586,33 +592,32 @@ docker exec kafka-1 kafka-consumer-perf-test \
 - [ ] Stress tests passed
 - [ ] Disaster recovery tested
 
-### Production Configuration
+### Remote VM & Trusted-Network Configuration
 
-**Update `.env` file:**
+> **Warning:** KIQ-PR01 uses unencrypted, unauthenticated **PLAINTEXT** listeners. Only enable non-loopback bindings on isolated, trusted private networks. Never deploy PLAINTEXT to public or untrusted networks.
+
+**Configure remote external advertised listeners (via `ENV_FILE` or `.env`):**
 ```bash
-# JVM Heap Size (per broker)
-KAFKA_HEAP_SIZE=8G
-
-# External Access (update with your IPs)
-EXTERNAL_HOST=your-server-ip
-
-# Log Retention (7 days default)
-LOG_RETENTION_HOURS=168
-LOG_RETENTION_BYTES=1073741824
-
-# Replication Settings
-DEFAULT_REPLICATION_FACTOR=3
-MIN_INSYNC_REPLICAS=2
+EXTERNAL_KAFKA_1_HOST=<reachable-vm-ip-or-dns>
+EXTERNAL_KAFKA_2_HOST=<reachable-vm-ip-or-dns>
+EXTERNAL_KAFKA_3_HOST=<reachable-vm-ip-or-dns>
+KAFKA_EXTERNAL_BIND_ADDRESS=<trusted-nic-ip-or-0.0.0.0>
+# Keep LOCAL_ADMIN_BIND_ADDRESS=127.0.0.1 so ZooKeeper and unauthenticated JMX stay loopback-only
+LOCAL_ADMIN_BIND_ADDRESS=127.0.0.1
 ```
 
-**Update `docker-compose.yml` for external access:**
-```yaml
-# In each kafka service, update KAFKA_ADVERTISED_LISTENERS:
-environment:
-  KAFKA_ADVERTISED_LISTENERS: >-
-    INTERNAL://kafka-1:19092,
-    EXTERNAL://${EXTERNAL_HOST}:9092
+`EXTERNAL_KAFKA_{1,2,3}_HOST` must **never** be set to `0.0.0.0` (rejected by preflight). Verify effective advertised listeners before startup:
+```bash
+./scripts/compose.sh config | grep KAFKA_ADVERTISED_LISTENERS
 ```
+
+Verify from a separate VM client using real Kafka protocol operations (not TCP/telnet alone):
+```bash
+./scripts/readiness-probe.sh --mode external \
+  --bootstrap-servers "<vm-host>:9092,<vm-host>:9093,<vm-host>:9094"
+```
+
+> **Historical Performance Baselines:** Existing files (`TEST_RESULTS.md`, `STRESS_TEST_SUMMARY.md`, `stress-test/test-results/STRESS_TEST_REPORT.md`) record historical stress-test runs and are not PR01 qualification evidence.
 
 ### Deployment Steps
 
@@ -865,14 +870,22 @@ docker exec kafka-1 kafka-topics --describe \
 
 #### Cluster Management
 ```bash
-make start          # Start cluster
-make stop           # Stop cluster
-make restart        # Restart cluster
-make status         # Show status
-make health         # Health check
+make preflight      # Run config, memory, Docker storage, port, and network preflight
+make start          # Start/reconcile cluster with health & E2E readiness probe
+make stop           # Stop containers (preserves containers and volumes)
+make restart        # Restart containers (preserves volumes)
+make down           # Remove containers and network (preserves volumes)
+make purge CONFIRM_PROJECT=<project>  # Guarded removal of project-owned volumes
+make clean CONFIRM_PROJECT=<project>  # Guarded alias for purge
+make status         # Show project container status
+make health         # Strict health check (0=HEALTHY, 1=DEGRADED/UNHEALTHY, 2=UNKNOWN)
+make readiness      # Bounded end-to-end produce/consume readiness probe
+make topics         # Create baseline topics and detect configuration drift
+make validate       # Validate config contract & effective Compose YAML
+make test-local     # Run T0 static + T1 unit + T2 configuration test suites
+make test-integration # Run T3/T4 real Docker runtime qualification on disposable project
 make logs           # View logs
 make ui             # Open Kafka UI
-make clean          # Remove all data (⚠️)
 ```
 
 #### Topic Commands
