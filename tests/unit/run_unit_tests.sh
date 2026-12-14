@@ -458,7 +458,7 @@ if [ "$1" = "ps" ]; then
         if [[ "$s" == volume=* ]]; then exit 0; fi
     done
     for s in "$@"; do
-        if [[ "$s" == *"working_dir"* ]]; then echo "'"${REPO_ROOT}"'"; exit 0; fi
+        if [[ "$s" == *"working_dir"* ]]; then echo "cid1|'"${REPO_ROOT}"'"; exit 0; fi
     done
     exit 0
 fi
@@ -470,8 +470,8 @@ if [ "$1" = "compose" ] && [[ "$*" == *"config --format json"* ]]; then
     fi
     exit 0
 fi
-if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
-    exit 1
+if [ "$1" = "network" ] && [ "$2" = "ls" ]; then
+    exit 0
 fi
 if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
     printf "ut16-proj_kafka-1-data\nother-proj_kafka-1-data\nexternal_shared_vol\n"

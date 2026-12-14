@@ -51,6 +51,7 @@ SHELL_SCRIPTS=(
     tests/run_static.sh
     tests/unit/run_unit_tests.sh
     tests/unit/run_review_fix_tests.sh
+    tests/unit/run_review_fix02_tests.sh
     tests/integration/run_integration_tests.sh
 )
 

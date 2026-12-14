@@ -82,9 +82,10 @@ validate: ## Validate configuration contract and effective Compose rendering
 test-static: ## Run T0 static validation (git diff --check, bash -n, compose config, optional shellcheck)
 	@./tests/run_static.sh
 
-test-unit: ## Run T1 unit regression test suite (UT01-UT24 + R01-R09 review-fix regressions)
+test-unit: ## Run T1 unit regression test suite (UT01-UT24 + R01-R15 review-fix regressions)
 	@./tests/unit/run_unit_tests.sh
 	@./tests/unit/run_review_fix_tests.sh
+	@./tests/unit/run_review_fix02_tests.sh
 
 test-config: ## Run T2 effective Compose configuration test suite (CT01-CT12)
 	@python3 ./tests/configuration/test_effective_config.py

@@ -174,7 +174,7 @@ fi
 rc=0
 out=""
 out="$(MOCK_R01_SCENARIO=cleanup_fail KIQ_DOCKER_BIN="${R01_DIR}/docker" IT_PROJECT_NAME="kiq-pr01-it-cfail" \
-    IT_MANIFEST_DIR="${TMP_BASE}/m7" PREFLIGHT_DISABLE_STORAGE_PROBE=true PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
+    IT_MANIFEST_DIR="${TMP_BASE}/m7" PREFLIGHT_DISABLE_STORAGE_PROBE=true PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
     "${REPO_ROOT}/tests/integration/run_integration_tests.sh" 2>&1)" || rc=$?
 if [ "$rc" -eq 1 ] && printf "%s" "$out" | grep -q "CLEANUP FAILURE"; then
     pass_test "RF_R01_7" "Cleanup failure propagates nonzero (exit 1) and reports CLEANUP FAILURE"
@@ -279,8 +279,8 @@ if [ "$1" = "ps" ]; then
             exit 0 ;;
     esac
 fi
-if [ "$1" = "network" ] && [ "$2" = "inspect" ]; then
-    exit 1
+if [ "$1" = "network" ] && [ "$2" = "ls" ]; then
+    exit 0
 fi
 if [ "$1" = "compose" ] && [[ "$*" == *"config --format json"* ]]; then
     if [ "${MOCK_R03_SCENARIO:-}" = "config_fail" ]; then
@@ -490,6 +490,7 @@ case "$tool:$*" in
         fi
         exit 0 ;;
     kafka-topics:*--create*)
+        touch "'"${R05_DIR}"'/create_attempted"
         if [ "${MOCK_R05_MODE:-}" = "create_timeout" ]; then
             sleep 15
             exit 0
@@ -523,20 +524,25 @@ case "$tool:$*" in
         fi
         exit 0 ;;
     kafka-topics:*--delete*)
+        touch "'"${R05_DIR}"'/deleted_called"
         exit 0 ;;
     kafka-topics:*--list*)
         case "${MOCK_R05_MODE:-}" in
             delete_persists)
-                printf "kiq-readiness-probe-%s\n" "${KIQ_PROBE_RUN_ID:-r05}"
+                if [ -f "'"${R05_DIR}"'/deleted_called" ]; then
+                    printf "kiq-readiness-probe-%s\n" "${KIQ_PROBE_RUN_ID:-r05}"
+                fi
                 exit 0 ;;
             list_fail)
-                echo "Error: broker unreachable during list" >&2
-                exit 1 ;;
+                if [ -f "'"${R05_DIR}"'/deleted_called" ]; then
+                    echo "Error: broker unreachable during list" >&2
+                    exit 1
+                fi
+                exit 0 ;;
             create_timeout)
-                # Simulate topic having been created on broker despite client timeout + unrelated topic
-                if [ ! -f "'"${R05_DIR}"'/deleted" ]; then
+                # Absent before create; present after create timeout (ambiguous ownership -> MUST NOT delete!)
+                if [ -f "'"${R05_DIR}"'/create_attempted" ]; then
                     printf "unrelated-app-topic\nkiq-readiness-probe-%s\n" "${KIQ_PROBE_RUN_ID:-r05}"
-                    touch "'"${R05_DIR}"'/deleted"
                 else
                     printf "unrelated-app-topic\n"
                 fi
@@ -599,22 +605,23 @@ else
     fail_test "RF_R05_5" "Incomplete ISR metadata was not rejected (rc=${rc})"
 fi
 
-# RF_R05_6: Topic creation timeout checks --list and cleans up ONLY probe topic (never unrelated-app-topic)
+# RF_R05_6: Topic creation timeout retains unacknowledged topic for manual inspection (NEVER auto-deletes) (R11)
 : > "$R05_LOG"
-rm -f "${R05_DIR}/deleted"
+rm -f "${R05_DIR}/deleted_called" "${R05_DIR}/create_attempted"
 rc=0
 out="$(MOCK_R05_MODE=create_timeout KIQ_PROBE_RUN_ID="r05cto" KIQ_PROBE_CMD_RUNNER="${R05_DIR}/probe-mock" \
     COMMAND_TIMEOUT_SECONDS=2 READINESS_PROBE_TIMEOUT_SECONDS=4 KIQ_PROBE_CLEANUP_TIMEOUT_SECONDS=3 \
     "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --expected-cluster-id "expected-cid-r05" --bootstrap-servers "b1:9092,b2:9093,b3:9094" --json 2>/dev/null)" || rc=$?
 if [ "$rc" -eq 1 ] && printf "%s" "$out" | grep -q '"failed_stage": "topic_create_timeout"' && \
-   grep -q -- "--delete --topic kiq-readiness-probe-r05cto" "$R05_LOG" && \
-   ! grep -q "unrelated-app-topic" "$R05_LOG"; then
-    pass_test "RF_R05_6" "Uncertain topic-create timeout cleans up ONLY probe topic without touching unrelated topics"
+   printf "%s" "$out" | grep -q 'uncertain_ownership_retained_for_manual_inspection:kiq-readiness-probe-r05cto' && \
+   ! grep -q -- "--delete" "$R05_LOG"; then
+    pass_test "RF_R05_6" "Uncertain topic-create timeout reports retained topic without auto-deleting unacknowledged ownership"
 else
     fail_test "RF_R05_6" "Topic creation timeout handling failed (rc=${rc})"
 fi
 
 # RF_R05_7: Topic deletion accepted but topic persists in --list -> FAIL cleanup
+rm -f "${R05_DIR}/deleted_called" "${R05_DIR}/create_attempted"
 rc=0
 out="$(MOCK_R05_MODE=delete_persists KIQ_PROBE_RUN_ID="r05pers" KIQ_PROBE_CMD_RUNNER="${R05_DIR}/probe-mock" \
     KIQ_PROBE_CLEANUP_TIMEOUT_SECONDS=2 \
@@ -627,6 +634,7 @@ else
 fi
 
 # RF_R05_8: Topic list failure during cleanup verification -> FAIL cleanup
+rm -f "${R05_DIR}/deleted_called" "${R05_DIR}/create_attempted"
 rc=0
 out="$(MOCK_R05_MODE=list_fail KIQ_PROBE_RUN_ID="r05lfail" KIQ_PROBE_CMD_RUNNER="${R05_DIR}/probe-mock" \
     "${REPO_ROOT}/scripts/readiness-probe.sh" --mode external --expected-cluster-id "expected-cid-r05" --bootstrap-servers "b1:9092,b2:9093,b3:9094" --json 2>/dev/null)" || rc=$?
@@ -753,7 +761,7 @@ fi
 
 # RF_R08_4: Non-overlapping CIDRs -> docker_network PASS
 out="$(MOCK_R08_NET=non_overlap SUBNET="172.29.0.0/16" KIQ_DOCKER_BIN="${R08_DIR}/docker" \
-    PREFLIGHT_DISABLE_STORAGE_PROBE=true PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true COMPOSE_PROJECT_NAME="r08-proj" \
+    PREFLIGHT_DISABLE_STORAGE_PROBE=true PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true COMPOSE_PROJECT_NAME="r08-proj" \
     "${REPO_ROOT}/scripts/preflight.sh" --json 2>/dev/null)" || true
 if python3 -c 'import json, sys; d = {c["id"]: c["status"] for c in json.loads(sys.argv[1])["checks"]}; assert d["docker_network"] == "PASS"' "$out"; then
     pass_test "RF_R08_4" "Non-overlapping CIDRs (172.29.0.0/16 vs 172.30.0.0/16) PASS"
