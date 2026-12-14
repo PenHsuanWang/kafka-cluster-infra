@@ -137,22 +137,27 @@ KAFKA_RUNTIME=kraft ./scripts/readiness-probe.sh --mode external \
 |---|---|---|
 | `KAFKA_RUNTIME=<mode> make start` | Non-destructive idempotent start/reconcile + preflight + storage guard + health + readiness | Preserved |
 | `KAFKA_RUNTIME=<mode> make stop` | Graceful stop (KRaft stops brokers before controllers so controlled shutdown completes) | Preserved |
-| `KAFKA_RUNTIME=<mode> make restart` | Project-scoped restart preserving persisted KRaft Cluster ID | Preserved |
+| `KAFKA_RUNTIME=<mode> make restart` | Guarded restart (in KRaft mode: acquires exclusive lifecycle lock, verifies all 6 volumes & Cluster ID, performs fail-closed ordered stop brokers -> controllers, then restarts with `KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false`) | Preserved |
 | `KAFKA_RUNTIME=<mode> make down` | Remove project containers and network (no `--remove-orphans`, no `-v`) | Preserved |
-| `KAFKA_RUNTIME=<mode> make purge CONFIRM_PROJECT=<exact-project-name>` | Fail-closed removal of verified mode-owned volumes ONLY (rejects foreign-mode, external, or ambiguous volumes; for volume-only `down`-ed clusters also pass `CONFIRM_VOLUME_ONLY=true`) | **Deleted (guarded)** |
+| `KAFKA_RUNTIME=<mode> make purge CONFIRM_PROJECT=<exact-project-name>` | Fail-closed removal of verified mode-owned volumes ONLY (acquires lifecycle lock, validates persisted identity ownership BEFORE mutation, rejects foreign-mode/external/ambiguous volumes; for volume-only `down`-ed clusters also pass `CONFIRM_VOLUME_ONLY=true`) | **Deleted (guarded)** |
 | `KAFKA_RUNTIME=<mode> make clean CONFIRM_PROJECT=<exact-project-name>` | Guarded alias for `make purge` | **Deleted (guarded)** |
+
+### Compose Wrapper Allowlist & Lifecycle Lock Boundaries
+
+- **`scripts/compose.sh` Allowlist:** Permits only read-only/diagnostic subcommands (`config`, `ps`, `logs`, `images`, `top`, `port`, `version`, `ls`, `events`), image preparation (`pull`), and privileged administrative container access (`exec` — explicitly privileged, **not** a read-only security boundary). Leading global Compose flags and all mutating or volume-removing subcommands (`up`, `start`, `stop`, `restart`, `down`, `down -v`, `down --volumes`, `rm`, `run`, `create`, etc.) are rejected before Docker invocation. This wrapper guards repository operator workflows and does not claim to restrict users who already hold direct Docker daemon administrator access.
+- **KRaft Exclusive Lifecycle Lock:** Supported KRaft lifecycle mutations (`start`, `restart`, `stop`, `down`, `purge`) share one daemon+project-scoped atomic lock (`${KIQ_STATE_DIR:-~/.kiq}/identities/<daemon_id>/<project>.init.lock`). Nested `restart -> start` calls re-enter via verified `owner_token`. Stale locks (e.g., after `SIGKILL` or interrupted finalization) are never auto-deleted; verify no active process owns the recorded PID, inspect persisted identity/storage evidence, and remove the stale lock manually before retrying. Local filesystem locks assume a single authoritative operator workstation when targeting a remote Docker daemon (`KIQ_CONFIRM_SINGLE_OPERATOR_INIT=true`).
 
 ---
 
 ## Automated Testing & Qualification
 
 ```bash
-# Run all local non-destructive test tiers (T0 Static + T1 Unit 122 tests + T2 Effective Config 27 tests)
+# Run all local non-destructive test tiers (T0 Static + T1 Unit 182 tests + T2 Effective Config 27 tests)
 make test-local
 
 # Or individually:
-make test-static              # T0: git diff --check, bash -n (18 scripts), both compose configs, optional shellcheck
-make test-unit                # T1: PR01 (98 tests) + PR02 KRaft KU01-KU24 (24 tests) = 122 mocked unit tests
+make test-static              # T0: git diff --check, bash -n (21 scripts), both compose configs, optional shellcheck
+make test-unit                # T1: PR01 (98) + PR02 KRaft (24) + FIX01 (36) + FIX02 (24) = 182 mocked unit tests
 make test-config              # T2: Legacy CT01-CT12 (12 tests) + KRaft KC01-KC15 (15 tests) = 27 effective config tests
 
 # Run real Docker runtime qualification against strictly disposable test projects:
