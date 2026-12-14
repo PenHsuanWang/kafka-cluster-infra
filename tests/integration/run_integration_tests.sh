@@ -1,34 +1,41 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # T3 & T4 — Real Docker Runtime Integration & Connectivity Qualification Suite
-# (IT01-IT17, NET01-NET04) — Hardened for R01, R06, R07, R09
+# (IT01-IT17, NET01-NET04) — Hardened for R01, R06, R07, R09, R10, R12, R15
 #
 # Safety & Qualification Guarantees:
-#   - R01: Requires dedicated disposable namespace (`kiq-pr01-it-*`), generates
-#          collision-resistant run ID, rejects any pre-existing containers,
-#          networks, or volumes for the target project, writes an exclusive
-#          per-run ownership manifest (O_CREAT|O_EXCL), cleans up ONLY resources
-#          created by the current run, preserves failed-run evidence, and never
-#          suppresses cleanup failures.
-#   - R06: Initializes and validates runtime configuration, Compose CLI, and
-#          Docker context explicitly inside the runner (works from `env -i`
-#          clean shell) and verifies container limits dynamically against the
-#          active selected profile.
-#   - R07: Assigns every required test ID (IT01-IT17, NET01-NET04) exactly one
-#          explicit status (PASS|FAIL|BLOCKED|NOT_RUN|SKIPPED), distinguishes
-#          missing host client prerequisites from real connectivity failures,
-#          includes live NET04 negative testing, and returns distinct nonzero
-#          exit code 3 (QUALIFICATION_PENDING) whenever required tests remain
-#          BLOCKED or NOT_RUN.
+#   - R01 / R12: Requires dedicated disposable namespace (`kiq-pr01-it-*`),
+#     collision-resistant Run ID, rejects any pre-existing containers/networks/
+#     volumes, writes an exclusive per-run ownership manifest (O_CREAT|O_EXCL),
+#     and binds IT17 + automatic purge strictly to the verified current run.
+#   - R10: Single idempotent global finalization handler covering normal exit,
+#     unexpected shell errors (ERR), EXIT, INT, and TERM without recursion;
+#     preserves original failure reason & exit code, saves evidence before
+#     cleanup, preserves manifest on cleanup failure, and never purges when
+#     ownership cannot be verified.
+#     Note: SIGKILL (kill -9) or abrupt host failure cannot invoke shell traps;
+#     manual recovery after SIGKILL requires inspecting the preserved manifest
+#     in ${IT_MANIFEST_DIR:-${TMPDIR:-/tmp}/kiq-pr01-it-manifests} and running:
+#       ./scripts/stop-cluster.sh purge --confirm-project <project> \
+#         --run-manifest <manifest> --run-id <run_id>
+#   - R06: Explicit clean-shell initialization & dynamic profile IT14 checks.
+#   - R07 / R15: Structured JSON assertions for NET04, exact drift & restore
+#     verification for IT09, single status per required ID, unauthorized SKIPPED
+#     treated as incomplete, and distinct exit 3 (QUALIFICATION_PENDING).
 #
 # Exit codes:
-#   0 - ALL required runtime & connectivity tests PASSED (0 FAIL, 0 BLOCKED, 0 NOT_RUN)
-#   1 - One or more tests FAILED or cleanup failed
-#   2 - Usage, namespace, ownership collision, or pre-existing resource rejection
-#   3 - Qualification PENDING (0 FAIL, but one or more required tests BLOCKED/NOT_RUN)
+#   0   - ALL 21 required tests PASSED (0 FAIL, 0 BLOCKED, 0 NOT_RUN, 0 SKIPPED)
+#   1   - One or more tests FAILED, unexpected shell error, or cleanup failed
+#   2   - Usage, namespace, ownership collision, or pre-existing resource error
+#   3   - Qualification PENDING (0 FAIL, but required tests BLOCKED/NOT_RUN/SKIPPED)
+#   130 - Interrupted by SIGINT (finalized and cleaned up)
+#   143 - Terminated by SIGTERM (finalized and cleaned up)
 # ==============================================================================
 
-set -euo pipefail
+set -Eeuo pipefail
+# Preserve original stdout on fd 3 so finalize_run never loses summary output if
+# an unexpected error occurs inside a `>/dev/null` redirected function call (R10).
+exec 3>&1
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
@@ -80,17 +87,27 @@ OWNED_BY_CURRENT_RUN=false
 MUTATION_STARTED=false
 IT_PURGED=false
 CLEANUP_FAILED=false
+FINALIZED=false
+PRE_OWNERSHIP_EXIT_CODE=""
+CURRENT_TEST_ID=""
+UNEXPECTED_ERROR=false
+UNEXPECTED_ERROR_REASON=""
+SIGNAL_NAME=""
+SIGNAL_EXIT_CODE=0
 
-# Test status ledger: every required ID gets exactly ONE explicit status (R07)
 ALL_TEST_IDS="IT01 IT02 IT03 IT04 IT05 IT06 IT07 IT08 IT09 IT10 IT11 IT12 IT13 IT14 IT15 IT16 IT17 NET01 NET02 NET03 NET04"
 STATUS_LEDGER=""
+
+has_test_status() {
+    local tid="$1"
+    printf "%s\n" "$STATUS_LEDGER" | awk -F'\t' -v id="$tid" '$1 == id {found=1; exit} END {exit found ? 0 : 1}'
+}
 
 set_test_status() {
     local tid="$1"
     local st="$2"
     local msg="$3"
     msg="$(printf "%s" "$msg" | tr '\t\r\n' '   ')"
-    # Replace any prior entry for tid so every ID appears exactly once
     STATUS_LEDGER="$(printf "%s" "$STATUS_LEDGER" | awk -F'\t' -v id="$tid" '$1 != id')"
     if [ -n "$STATUS_LEDGER" ]; then
         STATUS_LEDGER="${STATUS_LEDGER}"$'\n'"${tid}"$'\t'"${st}"$'\t'"${msg}"
@@ -111,14 +128,13 @@ mark_remaining_status() {
     local reason="$2"
     local tid
     for tid in $ALL_TEST_IDS; do
-        if ! printf "%s\n" "$STATUS_LEDGER" | awk -F'\t' -v id="$tid" '$1 == id {found=1; exit} END {exit found ? 0 : 1}'; then
+        if ! has_test_status "$tid"; then
             set_test_status "$tid" "$status" "$reason"
         fi
     done
 }
 
 # 3. Pre-existing resource & concurrent run collision gate (R01)
-# Fail closed if Docker daemon queries fail OR if ANY container/network/volume already exists!
 verify_fresh_disposable_project() {
     local existing_c existing_n existing_v
     if ! existing_c="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps -a \
@@ -155,7 +171,6 @@ verify_fresh_disposable_project() {
         printf "%s\n" "$colliding_vols" >&2
         return 2
     fi
-    # Also check by Compose project label (catches custom-named volumes labeled with this project)
     local labeled_vols
     if ! labeled_vols="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume ls \
         --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
@@ -169,7 +184,7 @@ verify_fresh_disposable_project() {
         return 2
     fi
 
-    # Atomic exclusive manifest creation (O_CREAT | O_EXCL) to prevent concurrent test-run collision
+    # Atomic exclusive manifest creation (O_CREAT | O_EXCL)
     if ! python3 -c '
 import json, os, sys
 manifest_path, run_id, project, repo_root, ts = sys.argv[1:6]
@@ -198,6 +213,12 @@ with os.fdopen(fd, "w") as f:
 save_failure_evidence() {
     mkdir -p "$EVIDENCE_DIR"
     printf "%s\n" "$STATUS_LEDGER" > "${EVIDENCE_DIR}/ledger.tsv"
+    if [ -n "$UNEXPECTED_ERROR_REASON" ]; then
+        printf "%s\n" "$UNEXPECTED_ERROR_REASON" > "${EVIDENCE_DIR}/unexpected_error.txt"
+    fi
+    if [ -n "$SIGNAL_NAME" ]; then
+        printf "Interrupted by SIG%s (exit=%s)\n" "$SIGNAL_NAME" "$SIGNAL_EXIT_CODE" > "${EVIDENCE_DIR}/signal.txt"
+    fi
     kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps -a \
         --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
         --format '{{.Names}}\t{{.State}}\t{{.Status}}' > "${EVIDENCE_DIR}/containers.tsv" 2>&1 || true
@@ -210,22 +231,16 @@ cleanup_disposable() {
         return 0
     fi
 
-    # Verify manifest still matches THIS exact run ID before mutating anything
-    if [ ! -f "$MANIFEST_FILE" ]; then
-        kiq_log_err "Ownership manifest missing at cleanup time (${MANIFEST_FILE}); refusing automatic purge"
-        CLEANUP_FAILED=true
-        return 1
-    fi
-    local m_run_id
-    m_run_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("run_id", ""))' "$MANIFEST_FILE" 2>/dev/null || true)"
-    if [ "$m_run_id" != "$TEST_RUN_ID" ]; then
-        kiq_log_err "Ownership manifest run_id mismatch ('${m_run_id}' != '${TEST_RUN_ID}'); refusing cleanup"
+    # Verify manifest still matches THIS exact run before touching anything (R10, R12)
+    if ! kiq_verify_run_manifest "$MANIFEST_FILE" "$TEST_RUN_ID"; then
+        kiq_log_err "Ownership manifest verification failed at cleanup time (${MANIFEST_FILE}); refusing automatic purge"
         CLEANUP_FAILED=true
         return 1
     fi
 
-    # Save diagnostic evidence if any failure occurred
-    if printf "%s\n" "$STATUS_LEDGER" | awk -F'\t' '$2 == "FAIL" {found=1; exit} END {exit found ? 0 : 1}'; then
+    # Save diagnostic evidence BEFORE cleanup whenever any failure/error/signal occurred (R10)
+    if [ "$UNEXPECTED_ERROR" = "true" ] || [ -n "$SIGNAL_NAME" ] || \
+       printf "%s\n" "$STATUS_LEDGER" | awk -F'\t' '$2 == "FAIL" {found=1; exit} END {exit found ? 0 : 1}'; then
         save_failure_evidence
     fi
 
@@ -235,13 +250,16 @@ cleanup_disposable() {
     fi
 
     if [ "${IT_KEEP_ON_FAILURE:-false}" = "true" ]; then
-        kiq_log_warn "IT_KEEP_ON_FAILURE=true: preserving disposable project '${COMPOSE_PROJECT_NAME}' for inspection."
+        kiq_log_warn "IT_KEEP_ON_FAILURE=true: preserving disposable project '${COMPOSE_PROJECT_NAME}' and manifest '${MANIFEST_FILE}'."
         return 0
     fi
 
     printf "\n--- Cleaning up run-owned disposable project '%s' (run_id=%s) ---\n" "$COMPOSE_PROJECT_NAME" "$TEST_RUN_ID"
-    if ! "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "$COMPOSE_PROJECT_NAME"; then
-        kiq_log_err "CLEANUP FAILURE: Failed to purge disposable test project '${COMPOSE_PROJECT_NAME}'"
+    if ! "${REPO_ROOT}/scripts/stop-cluster.sh" purge \
+        --confirm-project "$COMPOSE_PROJECT_NAME" \
+        --run-manifest "$MANIFEST_FILE" \
+        --run-id "$TEST_RUN_ID"; then
+        kiq_log_err "CLEANUP FAILURE: Failed to purge disposable test project '${COMPOSE_PROJECT_NAME}'; manifest preserved at '${MANIFEST_FILE}' for manual recovery"
         CLEANUP_FAILED=true
         return 1
     fi
@@ -250,7 +268,63 @@ cleanup_disposable() {
     return 0
 }
 
-emit_final_summary_and_exit() {
+# Global ERR / INT / TERM / EXIT handlers (R10)
+on_err() {
+    local err_rc="$1"
+    local err_line="$2"
+    local err_cmd="$3"
+    if [ "$FINALIZED" = "true" ]; then
+        return 0
+    fi
+    err_cmd="$(printf "%s" "$err_cmd" | tr '\r\n' '  ' | cut -c1-120)"
+    UNEXPECTED_ERROR=true
+    UNEXPECTED_ERROR_REASON="Unexpected command failure at line ${err_line} (exit=${err_rc}): ${err_cmd}"
+    kiq_log_err "$UNEXPECTED_ERROR_REASON"
+    if [ -n "$CURRENT_TEST_ID" ] && ! has_test_status "$CURRENT_TEST_ID"; then
+        set_test_status "$CURRENT_TEST_ID" "FAIL" "$UNEXPECTED_ERROR_REASON"
+    fi
+}
+
+on_signal() {
+    local sig="$1"
+    local sig_code="$2"
+    if [ "$FINALIZED" = "true" ]; then
+        return 0
+    fi
+    SIGNAL_NAME="$sig"
+    SIGNAL_EXIT_CODE="$sig_code"
+    kiq_log_err "Received SIG${sig} during test '${CURRENT_TEST_ID:-init}'; finalizing and cleaning up run-owned resources..."
+    if [ -n "$CURRENT_TEST_ID" ] && ! has_test_status "$CURRENT_TEST_ID"; then
+        set_test_status "$CURRENT_TEST_ID" "FAIL" "Interrupted by SIG${sig}"
+    fi
+    exit "$sig_code"
+}
+
+finalize_run() {
+    local trap_rc=$?
+    if [ "$FINALIZED" = "true" ]; then
+        return 0
+    fi
+    FINALIZED=true
+    trap - EXIT ERR INT TERM
+    set +e
+    # Restore original stdout in case error occurred inside a redirected function call (preserve stderr!)
+    exec 1>&3
+
+    # Early exit before ownership manifest was established (e.g., R01 pre-existing resource rejection)
+    if [ -n "$PRE_OWNERSHIP_EXIT_CODE" ]; then
+        exit "$PRE_OWNERSHIP_EXIT_CODE"
+    fi
+
+    # Record all remaining unexecuted required IDs explicitly (R10)
+    if [ -n "$SIGNAL_NAME" ]; then
+        mark_remaining_status "NOT_RUN" "Aborted after SIG${SIGNAL_NAME}"
+    elif [ "$UNEXPECTED_ERROR" = "true" ]; then
+        mark_remaining_status "NOT_RUN" "Aborted after unexpected failure in ${CURRENT_TEST_ID:-runner}"
+    else
+        mark_remaining_status "NOT_RUN" "Not executed"
+    fi
+
     local cleanup_rc=0
     cleanup_disposable || cleanup_rc=$?
     if [ "$cleanup_rc" -ne 0 ]; then
@@ -263,6 +337,9 @@ import sys
 all_ids = sys.argv[1].split()
 raw = sys.argv[2]
 cleanup_failed = (sys.argv[3] == "true")
+unexpected_err = (sys.argv[4] == "true")
+sig_name = sys.argv[5]
+sig_code = int(sys.argv[6])
 
 seen = {}
 for line in raw.splitlines():
@@ -282,20 +359,28 @@ print(
     "PASS={PASS} FAIL={FAIL} BLOCKED={BLOCKED} NOT_RUN={NOT_RUN} SKIPPED={SKIPPED}".format(**counts)
 )
 if cleanup_failed:
-    print("Verdict: FAIL (cleanup failure occurred)")
+    print("Verdict: FAIL (cleanup failure occurred; ownership manifest preserved)")
     sys.exit(1)
-if counts["FAIL"] > 0:
+if sig_name:
+    print(f"Verdict: FAIL (interrupted by SIG{sig_name})")
+    sys.exit(sig_code if sig_code > 0 else 1)
+if unexpected_err or counts["FAIL"] > 0:
     print("Verdict: FAIL")
     sys.exit(1)
-if counts["BLOCKED"] > 0 or counts["NOT_RUN"] > 0:
-    print("Verdict: QUALIFICATION_PENDING (required tests remain BLOCKED or NOT_RUN)")
+if counts["BLOCKED"] > 0 or counts["NOT_RUN"] > 0 or counts["SKIPPED"] > 0:
+    print("Verdict: QUALIFICATION_PENDING (required tests remain BLOCKED, NOT_RUN, or SKIPPED)")
     sys.exit(3)
 print("Verdict: PASS (all required runtime and connectivity tests passed)")
 sys.exit(0)
-' "$ALL_TEST_IDS" "$STATUS_LEDGER" "$CLEANUP_FAILED" || summary_rc=$?
+' "$ALL_TEST_IDS" "$STATUS_LEDGER" "$CLEANUP_FAILED" "$UNEXPECTED_ERROR" "$SIGNAL_NAME" "$SIGNAL_EXIT_CODE" || summary_rc=$?
 
     exit "$summary_rc"
 }
+
+trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'finalize_run' EXIT
 
 printf "=== KIQ-PR01 Real Docker Runtime Qualification ===\n"
 printf "Project:         %s\n" "$COMPOSE_PROJECT_NAME"
@@ -308,27 +393,35 @@ kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" version --format 'Docker Client={{
 printf "Compose CLI:     %s (%s)\n" "$KIQ_COMPOSE_MODE" "$KIQ_COMPOSE_VERSION"
 
 # Verify zero pre-existing resources & create exclusive run ownership manifest (R01)
-verify_fresh_disposable_project || exit 2
+if ! verify_fresh_disposable_project; then
+    PRE_OWNERSHIP_EXIT_CODE=2
+    exit 2
+fi
 
 printf "\n--- Running Preflight Gate ---\n"
 preflight_rc=0
-"${REPO_ROOT}/scripts/preflight.sh" || preflight_rc=$?
+if "${REPO_ROOT}/scripts/preflight.sh"; then
+    preflight_rc=0
+else
+    preflight_rc=$?
+fi
 if [ "$preflight_rc" -ne 0 ]; then
-    mark_remaining_status "BLOCKED" "Preflight gate reported FATAL blocker (exit=${preflight_rc})"
-    emit_final_summary_and_exit
+    mark_remaining_status "BLOCKED" "Preflight gate reported FATAL/BLOCKED precondition (exit=${preflight_rc})"
+    exit 3
 fi
 
 # IT01: Cold start on newly created test volumes
+CURRENT_TEST_ID="IT01"
 MUTATION_STARTED=true
 if "${REPO_ROOT}/scripts/start-cluster.sh"; then
     set_test_status "IT01" "PASS" "Cold start on clean test volumes succeeded"
 else
     set_test_status "IT01" "FAIL" "Cold start failed"
-    mark_remaining_status "NOT_RUN" "Aborted after IT01 failure"
-    emit_final_summary_and_exit
+    exit 1
 fi
 
 # IT02, IT03, IT04: Strict health JSON verifying 3 ZK voting nodes, 3 brokers, HEALTHY
+CURRENT_TEST_ID="IT02"
 CLUSTER_ID=""
 health_json=""
 if health_json="$("${REPO_ROOT}/scripts/health-check.sh" --json)"; then
@@ -361,11 +454,13 @@ else
     set_test_status "IT04" "FAIL" "health-check.sh returned nonzero"
 fi
 
-# IT05 & IT15: Real produce/consume readiness probe + verified deletion (R05, R09)
+# IT05 & IT15: Real produce/consume readiness probe + verified deletion (R05, R09, R11)
+CURRENT_TEST_ID="IT05"
 probe_run_id="it05-${TEST_RUN_ID}"
 probe_topic="kiq-readiness-probe-${probe_run_id}"
 if [ -n "$CLUSTER_ID" ] && KIQ_PROBE_RUN_ID="$probe_run_id" "${REPO_ROOT}/scripts/readiness-probe.sh" --mode internal --expected-cluster-id "$CLUSTER_ID"; then
     set_test_status "IT05" "PASS" "Real internal produce/consume readiness probe succeeded"
+    CURRENT_TEST_ID="IT15"
     if list_after="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-topics --list --bootstrap-server kafka-1:19092 2>&1)"; then
         if ! printf "%s\n" "$list_after" | awk -v t="$probe_topic" '$0 == t {found=1; exit} END {exit found ? 0 : 1}'; then
             set_test_status "IT15" "PASS" "Probe cleanup left no residual temporary topic"
@@ -381,6 +476,7 @@ else
 fi
 
 # IT06: Repeated startup remains non-destructive and idempotent
+CURRENT_TEST_ID="IT06"
 if "${REPO_ROOT}/scripts/start-cluster.sh"; then
     set_test_status "IT06" "PASS" "Repeated startup remained non-destructive and idempotent"
 else
@@ -388,37 +484,58 @@ else
 fi
 
 # IT07 & IT08: Example topics created & repeated topic setup is idempotent
+CURRENT_TEST_ID="IT07"
 if "${REPO_ROOT}/scripts/create-topics.sh"; then
     set_test_status "IT07" "PASS" "Example topics created and verified"
 else
     set_test_status "IT07" "FAIL" "Initial create-topics.sh failed"
 fi
 
+CURRENT_TEST_ID="IT08"
 if "${REPO_ROOT}/scripts/create-topics.sh"; then
     set_test_status "IT08" "PASS" "Repeated create-topics.sh is idempotent with zero drift"
 else
     set_test_status "IT08" "FAIL" "Repeated create-topics.sh failed"
 fi
 
-# IT09: Topic configuration drift is detected
+# IT09: Exact topic configuration drift detection & verified restoration (R15)
+CURRENT_TEST_ID="IT09"
 if kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-configs \
     --bootstrap-server kafka-1:19092 \
     --entity-type topics --entity-name low-latency-commands \
     --alter --add-config retention.ms=123456789 >/dev/null; then
-    if ! "${REPO_ROOT}/scripts/create-topics.sh" >/dev/null 2>&1; then
-        set_test_status "IT09" "PASS" "Topic configuration drift detected (nonzero exit)"
+    drift_out=""
+    drift_rc=0
+    if drift_out="$("${REPO_ROOT}/scripts/create-topics.sh" 2>&1)"; then
+        drift_rc=0
     else
-        set_test_status "IT09" "FAIL" "create-topics.sh failed to detect retention.ms drift"
+        drift_rc=$?
     fi
-    kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-configs \
+
+    restore_ok=false
+    if kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-configs \
         --bootstrap-server kafka-1:19092 \
         --entity-type topics --entity-name low-latency-commands \
-        --alter --add-config retention.ms=86400000 >/dev/null || true
+        --alter --add-config retention.ms=86400000 >/dev/null && \
+       "${REPO_ROOT}/scripts/create-topics.sh" --verify-only >/dev/null 2>&1; then
+        restore_ok=true
+    fi
+
+    if [ "$drift_rc" -ne 0 ] && \
+       printf "%s\n" "$drift_out" | grep -Fq "DRIFT [low-latency-commands]: config 'retention.ms' expected='86400000', actual='123456789'" && \
+       [ "$restore_ok" = "true" ]; then
+        set_test_status "IT09" "PASS" "Exact retention.ms drift detected and topic restoration verified"
+    elif [ "$restore_ok" != "true" ]; then
+        set_test_status "IT09" "FAIL" "Failed to restore and re-verify low-latency-commands retention.ms=86400000"
+    else
+        set_test_status "IT09" "FAIL" "create-topics.sh did not report expected retention.ms drift (rc=${drift_rc})"
+    fi
 else
     set_test_status "IT09" "FAIL" "Failed to inject controlled retention.ms drift for IT09"
 fi
 
 # IT10, IT11, IT16: Stop/start and container recreation preserve persistent data
+CURRENT_TEST_ID="IT10"
 PERSIST_TOPIC="kiq-it-persist-${TEST_RUN_ID}"
 PERSIST_MSG="persist-payload-${TEST_RUN_ID}"
 kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-topics --create \
@@ -441,6 +558,7 @@ else
 fi
 
 # IT16 & IT11: safe down preserves all 9 volumes & recreation preserves data
+CURRENT_TEST_ID="IT16"
 "${REPO_ROOT}/scripts/stop-cluster.sh" down
 vol_cnt="$(kiq_list_owned_volumes strict | awk 'NF{c++} END{print c+0}')"
 if [ "$vol_cnt" -eq 9 ]; then
@@ -448,6 +566,7 @@ if [ "$vol_cnt" -eq 9 ]; then
 else
     set_test_status "IT16" "FAIL" "Expected 9 preserved volumes after down, found ${vol_cnt}"
 fi
+CURRENT_TEST_ID="IT11"
 "${REPO_ROOT}/scripts/start-cluster.sh"
 got_msg2=""
 if got_msg2="$(kiq_compose_timeout 25 exec -T kafka-1 kafka-console-consumer \
@@ -459,14 +578,20 @@ else
 fi
 
 # IT12 & IT13: One stopped broker causes strict health failure; restart restores HEALTHY
+CURRENT_TEST_ID="IT12"
 kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" stop kafka-3
 h_outage_rc=0
-"${REPO_ROOT}/scripts/health-check.sh" --quiet >/dev/null 2>&1 || h_outage_rc=$?
+if "${REPO_ROOT}/scripts/health-check.sh" --quiet >/dev/null 2>&1; then
+    h_outage_rc=0
+else
+    h_outage_rc=$?
+fi
 if [ "$h_outage_rc" -eq 1 ]; then
     set_test_status "IT12" "PASS" "Stopped broker kafka-3 triggered strict health failure (exit 1)"
 else
     set_test_status "IT12" "FAIL" "Expected exit 1 during kafka-3 outage, got ${h_outage_rc}"
 fi
+CURRENT_TEST_ID="IT13"
 kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" start kafka-3
 recovered=false
 for _ in $(seq 1 30); do
@@ -483,6 +608,7 @@ else
 fi
 
 # IT14: Verify actual container limits dynamically against active selected profile (R06)
+CURRENT_TEST_ID="IT14"
 k1_cid="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" ps -q kafka-1)"
 exp_mem_bytes="$(kiq_size_to_bytes "$KAFKA_MEMORY_LIMIT")"
 if python3 -c '
@@ -506,6 +632,7 @@ else
 fi
 
 # NET01: Independent Docker-network ephemeral client container readiness probe
+CURRENT_TEST_ID="NET01"
 if [ -n "$CLUSTER_ID" ] && "${REPO_ROOT}/scripts/readiness-probe.sh" --mode docker-net --expected-cluster-id "$CLUSTER_ID"; then
     set_test_status "NET01" "PASS" "Docker-network ephemeral client container readiness probe succeeded"
 else
@@ -513,6 +640,7 @@ else
 fi
 
 # NET02: Host client connectivity probe — distinguish missing client prerequisite from real failure (R07)
+CURRENT_TEST_ID="NET02"
 HOST_CLIENT_AVAILABLE=false
 if command -v kafka-topics >/dev/null 2>&1 || command -v kafka-topics.sh >/dev/null 2>&1 || [ "$(uname -s)" = "Linux" ]; then
     HOST_CLIENT_AVAILABLE=true
@@ -529,36 +657,88 @@ else
 fi
 
 # NET03: Independent remote VM client
+CURRENT_TEST_ID="NET03"
 set_test_status "NET03" "BLOCKED" "Independent remote client VM not attached; run readiness-probe.sh --mode external --expected-cluster-id <id> from a separate VM"
 
-# NET04: Safe live negative connectivity test (unreachable endpoint & wrong cluster identity must fail closed) (R07)
+# NET04: Safe live negative connectivity test with structured JSON stage assertions (R15)
+CURRENT_TEST_ID="NET04"
 net04_bad_ep_rc=0
-"${REPO_ROOT}/scripts/readiness-probe.sh" --mode external \
+net04_bad_ep_json=""
+if net04_bad_ep_json="$("${REPO_ROOT}/scripts/readiness-probe.sh" --mode external \
     --bootstrap-servers "127.0.0.1:$((EXTERNAL_KAFKA_3_PORT + 500))" \
     --expected-cluster-id "${CLUSTER_ID:-invalid}" \
-    --json >/dev/null 2>&1 || net04_bad_ep_rc=$?
-net04_bad_cid_rc=0
-"${REPO_ROOT}/scripts/readiness-probe.sh" --mode docker-net \
-    --expected-cluster-id "wrong-cluster-id-${TEST_RUN_ID}" \
-    --json >/dev/null 2>&1 || net04_bad_cid_rc=$?
-if [ "$net04_bad_ep_rc" -ne 0 ] && [ "$net04_bad_cid_rc" -ne 0 ]; then
-    set_test_status "NET04" "PASS" "Invalid/unreachable endpoint (rc=${net04_bad_ep_rc}) and wrong cluster ID (rc=${net04_bad_cid_rc}) rejected fail-closed"
+    --json 2>/dev/null)"; then
+    net04_bad_ep_rc=0
 else
-    set_test_status "NET04" "FAIL" "Negative connectivity probe produced false success (bad_ep_rc=${net04_bad_ep_rc}, bad_cid_rc=${net04_bad_cid_rc})"
+    net04_bad_ep_rc=$?
 fi
 
-# IT17: Guarded purge removes ONLY disposable test-owned volumes
-if ! "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "wrong-name" >/dev/null 2>&1 && \
-   "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "$COMPOSE_PROJECT_NAME"; then
+net04_bad_cid_rc=0
+net04_bad_cid_json=""
+if net04_bad_cid_json="$("${REPO_ROOT}/scripts/readiness-probe.sh" --mode docker-net \
+    --expected-cluster-id "wrong-cluster-id-${TEST_RUN_ID}" \
+    --json 2>/dev/null)"; then
+    net04_bad_cid_rc=0
+else
+    net04_bad_cid_rc=$?
+fi
+
+if net04_err="$(python3 -c '
+import json, sys
+ep_rc, ep_raw, cid_rc, cid_raw = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4]
+if ep_rc != 1:
+    print(f"unreachable endpoint expected rc=1, got {ep_rc}")
+    sys.exit(1)
+try:
+    ep_obj = json.loads(ep_raw)
+except Exception as exc:
+    print(f"unreachable endpoint did not emit valid JSON: {exc}")
+    sys.exit(1)
+if ep_obj.get("failed_stage") not in ("connect", "advertised_endpoint"):
+    stage = ep_obj.get("failed_stage")
+    print(f"unreachable endpoint wrong failed_stage={stage}")
+    sys.exit(1)
+
+if cid_rc != 1:
+    print(f"wrong cluster ID expected rc=1, got {cid_rc}")
+    sys.exit(1)
+try:
+    cid_obj = json.loads(cid_raw)
+except Exception as exc:
+    print(f"wrong cluster ID did not emit valid JSON: {exc}")
+    sys.exit(1)
+if cid_obj.get("failed_stage") != "cluster_id":
+    stage = cid_obj.get("failed_stage")
+    print(f"wrong cluster ID wrong failed_stage={stage}")
+    sys.exit(1)
+reason = cid_obj.get("failure_reason") or ""
+if "Cluster ID mismatch" not in reason:
+    print(f"wrong cluster ID missing mismatch reason: {reason}")
+    sys.exit(1)
+' "$net04_bad_ep_rc" "$net04_bad_ep_json" "$net04_bad_cid_rc" "$net04_bad_cid_json" 2>&1)"; then
+    set_test_status "NET04" "PASS" "Structured JSON verified: unreachable endpoint rejected (connect/advertised_endpoint) and wrong cluster ID rejected (cluster_id)"
+else
+    set_test_status "NET04" "FAIL" "Structured NET04 assertion failed: ${net04_err}"
+fi
+
+# IT17: Guarded purge bound to current-run ownership manifest removes ONLY disposable test-owned volumes (R10, R12)
+CURRENT_TEST_ID="IT17"
+if kiq_verify_run_manifest "$MANIFEST_FILE" "$TEST_RUN_ID" && \
+   ! "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "wrong-name" >/dev/null 2>&1 && \
+   "${REPO_ROOT}/scripts/stop-cluster.sh" purge \
+       --confirm-project "$COMPOSE_PROJECT_NAME" \
+       --run-manifest "$MANIFEST_FILE" \
+       --run-id "$TEST_RUN_ID"; then
     IT_PURGED=true
     rem_vols="$(kiq_list_owned_volumes strict | awk 'NF{c++} END{print c+0}')"
     if [ "$rem_vols" -eq 0 ]; then
-        set_test_status "IT17" "PASS" "Guarded purge removed all disposable run-owned volumes (0 remaining)"
+        set_test_status "IT17" "PASS" "Guarded manifest-bound purge removed all disposable run-owned volumes (0 remaining)"
     else
         set_test_status "IT17" "FAIL" "${rem_vols} disposable test volumes remained after purge"
     fi
 else
-    set_test_status "IT17" "FAIL" "Guarded purge failed"
+    set_test_status "IT17" "FAIL" "Guarded manifest-bound purge failed"
 fi
 
-emit_final_summary_and_exit
+CURRENT_TEST_ID=""
+exit 0
