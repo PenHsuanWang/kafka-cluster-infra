@@ -996,7 +996,23 @@ kiq_verify_project_identity() {
     return 0
 }
 
-# Verify a current-run ownership manifest (used by integration runner & strict purge) (R10, R12)
+# Query the stable Docker daemon ID (UUID) from the active Docker context (F01)
+kiq_get_docker_daemon_id() {
+    local daemon_id=""
+    if ! daemon_id="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" info --format '{{.ID}}' 2>/dev/null)"; then
+        kiq_log_err "Failed to query Docker daemon identity ('docker info --format {{.ID}}')"
+        return 1
+    fi
+    daemon_id="$(printf "%s" "$daemon_id" | tr -d '\r\n[:space:]')"
+    if [ -z "$daemon_id" ] || [ "$daemon_id" = "<no value>" ] || [[ "$daemon_id" == *"|"* ]]; then
+        kiq_log_err "Unverifiable or malformed Docker daemon identity: '${daemon_id:-empty}'"
+        return 1
+    fi
+    printf "%s\n" "$daemon_id"
+    return 0
+}
+
+# Verify a current-run ownership manifest bound to exact Docker daemon identity (R10, R12, F01)
 kiq_verify_run_manifest() {
     local manifest_path="$1"
     local expected_run_id="$2"
@@ -1007,9 +1023,14 @@ kiq_verify_run_manifest() {
         kiq_log_err "Run ownership manifest missing: ${manifest_path}"
         return 1
     fi
+    local current_daemon_id=""
+    if ! current_daemon_id="$(kiq_get_docker_daemon_id)"; then
+        kiq_log_err "Cannot verify run ownership manifest: current Docker daemon identity is unverifiable"
+        return 1
+    fi
     python3 -c '
 import json, sys
-path, exp_run, exp_proj, exp_root = sys.argv[1:5]
+path, exp_run, exp_proj, exp_root, cur_daemon = sys.argv[1:6]
 try:
     with open(path) as f:
         data = json.load(f)
@@ -1034,7 +1055,14 @@ actual_root = data.get("repo_root")
 if actual_root != exp_root:
     print(f"manifest repo_root mismatch: {actual_root} != {exp_root}", file=sys.stderr)
     sys.exit(1)
-' "$manifest_path" "$expected_run_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT"
+actual_daemon = data.get("docker_daemon_id")
+if not isinstance(actual_daemon, str) or not actual_daemon.strip():
+    print("manifest missing docker_daemon_id (legacy manifest requires manual operator verification and --confirm-volume-only recovery)", file=sys.stderr)
+    sys.exit(1)
+if actual_daemon.strip() != cur_daemon:
+    print(f"manifest docker_daemon_id mismatch: manifest={actual_daemon.strip()} != current={cur_daemon}", file=sys.stderr)
+    sys.exit(1)
+' "$manifest_path" "$expected_run_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT" "$current_daemon_id"
 }
 
 # Verify a single volume is strictly owned by this project (fail-closed on inspect errors) (R03)
