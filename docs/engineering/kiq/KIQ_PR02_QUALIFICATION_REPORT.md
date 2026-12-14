@@ -2,7 +2,7 @@
 
 ## 1. Test Environment
 
-- **Execution Timestamp (UTC):** `2026-12-14T18:16:31Z` (KRaft `--core-only` integration gate), `2026-12-14T18:16:45Z` (separate legacy integration gate), `2026-12-14T18:37:15Z` (full 182-test unit, 27-test config, and 21-script static verification after `KIQ-PR02-FIX02`)
+- **Execution Timestamp (UTC):** `2026-12-14T18:16:31Z` (KRaft `--core-only` integration gate), `2026-12-14T18:16:45Z` (separate legacy integration gate), `2026-12-14T20:00:30Z` (full 185-test unit, 27-test config, and 21-script static verification after Final Lifecycle Boundary Closure `F01`–`F02`)
 - **Host OS & CPU Architecture:** macOS (`Darwin 25.5.0`, `arm64`)
 - **Docker Engine:** Client `29.1.3` (`darwin/arm64`) / Server Docker Desktop `4.70.0` Engine `29.4.0` (`linux/arm64`, 8 CPUs, `11948 MiB` RAM, driver `overlay2`)
 - **Docker Compose:** Plugin `v5.1.2` (`docker compose`)
@@ -33,13 +33,13 @@
 | **T1** Unit (PR01 Review Fix 2 + Closure) | `run_review_fix02_tests.sh` (`RF2_R10`–`RF3_F03`) | 32 | 0 | 0 | 0 | 0 | `0` |
 | **T1** Unit (PR02 KRaft) | `run_kraft_unit_tests.sh` (`KU01`–`KU24`) | 24 | 0 | 0 | 0 | 0 | `0` |
 | **T1** Unit (PR02 Review Fix 1) | `run_kraft_review_fix_tests.sh` (`KRF_R01`–`KRF_R08`) | 36 | 0 | 0 | 0 | 0 | `0` |
-| **T1** Unit (PR02 Review Fix 2) | `run_kraft_review_fix02_tests.sh` (`KRF2_R09`–`KRF2_R12`) | 24 | 0 | 0 | 0 | 0 | `0` |
+| **T1** Unit (PR02 Review Fix 2 + Closure) | `run_kraft_review_fix02_tests.sh` (`KRF2_R09`–`KRF2_R12`, `KRF2_F01`–`KRF2_F02`) | 27 | 0 | 0 | 0 | 0 | `0` |
 | **T2** Effective Config (Legacy) | `test_effective_config.py` (`CT01`–`CT12`) | 12 | 0 | 0 | 0 | 0 | `0` |
 | **T2** Effective Config (KRaft) | `test_kraft_effective_config.py` (`KC01`–`KC15`) | 15 | 0 | 0 | 0 | 0 | `0` |
 | **T3/T4** Live KRaft Runtime & Connectivity | `run_kraft_integration_tests.sh` (`KI01`–`KI20`, `KN01`–`KN05`) | 0 | 0 | 25 | 0 | 0 | `3` (`QUALIFICATION_PENDING`) |
 | **T5** Live Legacy Runtime & Connectivity | `run_integration_tests.sh` (`IT01`–`IT17`, `NET01`–`NET04`) | 0 | 0 | 21 | 0 | 0 | `3` (`QUALIFICATION_PENDING`) |
 
-**Mocked Unit Total (`T1`):** `182 PASS`, `0 FAIL`. **Effective Config Total (`T2`):** `27 PASS`, `0 FAIL`. Mocked unit results are never counted as live Kafka runtime evidence.
+**Mocked Unit Total (`T1`):** `185 PASS`, `0 FAIL`. **Effective Config Total (`T2`):** `27 PASS`, `0 FAIL`. Mocked unit results are never counted as live Kafka runtime evidence.
 
 ---
 
@@ -105,7 +105,7 @@ Verdict: QUALIFICATION_PENDING (exit=3)
 | AC02-09 | Mode selection is explicit, deterministic, and validated | PASS | N/A | **PASS** | `KU01`–`KU06`, `T0.5` |
 | AC02-10 | Existing default legacy behavior preserved | PASS | PASS (legacy preflight unchanged) | **PASS** | `T0.6`, `CT01`–`CT12`, `98/98` PR01 unit tests, `KU01` |
 | AC02-11 | Legacy and KRaft persistent storage are independent | PASS | N/A | **PASS** | `KC13`, `KU06` |
-| AC02-12 | Cross-mode project and volume collisions fail closed | PASS | N/A | **PASS** | `KU07`, `KU08`, `KU21`, `KRF_R03_3`, `KRF_R07_1` |
+| AC02-12 | Cross-mode project and volume collisions fail closed | PASS | N/A | **PASS** | `KU07`, `KU08`, `KU21`, `KRF_R03_3`, `KRF_R07_1`, `KRF2_F01_1`, `KRF2_F01_2` |
 | AC02-13 | One consistent Cluster ID established across all six nodes | PASS (`KU09`, `KRF_R02_6`) | **BLOCKED** (`KI01`/`KI02`) | **BLOCKED** | Docker VM storage exhausted |
 | AC02-14 | Persistent Cluster ID survives restart and recreation | PASS (`KU10`, `KRF_R01_1`, `KRF_R07_1`) | **BLOCKED** (`KI07`–`KI09`) | **BLOCKED** | Docker VM storage exhausted |
 | AC02-15 | Wrong node or cluster identity rejected before unsafe formatting | PASS (`KU11`, `KU12`, `KRF_R01_2`–`KRF_R01_6`, `KRF2_R11_1`–`KRF2_R11_2`) | N/A (storage + entrypoint guard) | **PASS** | `scripts/lib/kraft-storage.sh`, `config/kraft/guarded-entrypoint.sh`, `KU11`, `KU12`, `KRF_R01_*`, `KRF2_R11_*` |
@@ -126,7 +126,7 @@ Verdict: QUALIFICATION_PENDING (exit=3)
 | AC02-30 | Preflight preserves authoritative storage and identity safeguards | PASS (`KU19`, `KU20`, `RF3_F02_1`, `KRF_R05_1`–`KRF_R05_5`) | PASS (live `--core-only` preflight blocked safely) | **PASS** | Clean-shell KRaft & legacy preflight runs |
 | AC02-31 | Guarded purge cannot delete other-mode or unrelated resources | PASS (`KU21`, `KRF_R08_1`–`KRF_R08_4`, `KRF2_R09_1`–`KRF2_R09_3`, `KRF2_R10_1`–`KRF2_R10_8`, `KRF_R07_1`) | **BLOCKED** (`KI19`, `KI20`) | **BLOCKED** | Live disposable KRaft purge blocked by disk |
 | AC02-32 | Existing PR01 static/unit/configuration regressions pass | PASS | N/A | **PASS** | `T0` (6/6+1 blocked), `98/98` unit, `12/12` config |
-| AC02-33 | New KRaft static/unit/configuration tests pass | PASS | N/A | **PASS** | `T0` (21 scripts), `24/24` (`KU01`–`KU24`), `36/36` (`KRF_R01`–`KRF_R08`), `24/24` (`KRF2_R09`–`KRF2_R12`), `15/15` (`KC01`–`KC15`) |
+| AC02-33 | New KRaft static/unit/configuration tests pass | PASS | N/A | **PASS** | `T0` (21 scripts), `24/24` (`KU01`–`KU24`), `36/36` (`KRF_R01`–`KRF_R08`), `27/27` (`KRF2_R09`–`KRF2_R12`, `KRF2_F01`–`KRF2_F02`), `15/15` (`KC01`–`KC15`) |
 | AC02-34 | Real runtime test results and blockers accurately recorded | PASS | PASS (exit `3` recorded) | **PASS** | Section 4A & 6 |
 | AC02-35 | Legacy runtime qualification tracked independently | PASS | PASS (exit `3` recorded) | **PASS** | Section 4B; PR01 reports preserved untouched |
 | AC02-36 | Documentation and operator commands match actual implementation | PASS | N/A | **PASS** | `README.md`, `Makefile`, `KIQ_PR02_*.md` |
@@ -144,7 +144,7 @@ git diff --check                                                                
 KAFKA_RUNTIME=zookeeper make validate                                                     # exit 0
 KAFKA_RUNTIME=kraft make validate                                                         # exit 0
 make test-static                                                                          # exit 0 (6 PASS, 1 BLOCKED shellcheck)
-make test-unit                                                                            # exit 0 (182/182 PASS)
+make test-unit                                                                            # exit 0 (185/185 PASS)
 make test-config                                                                          # exit 0 (27/27 PASS)
 env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ./tests/integration/run_kraft_integration_tests.sh   # exit 3 (BLOCKED=25)
 env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ./tests/integration/run_integration_tests.sh         # exit 3 (BLOCKED=21)
@@ -156,4 +156,4 @@ env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ./tests/integration/ru
 
 **`KIQ_PR02_IMPLEMENTED_QUALIFICATION_PENDING`**
 
-Implementation of all KIQ-PR02 work packages (`WP02.1`–`WP02.10`), baseline defect corrections (`K01`–`K12`), independent review remediation rounds (`KIQ-PR02-FIX01`: `R01`–`R08`; `KIQ-PR02-FIX02`: `R09`–`R12`), static validation (`T0`: 6/6 PASS + 1 blocked `shellcheck`, `21` scripts), full unit regression (`T1`: `182/182` PASS — `98` PR01 + `24` KRaft + `36` PR02 FIX01 + `24` PR02 FIX02), and effective Compose configuration verification (`T2`: `27/27` PASS — `12` legacy + `15` KRaft) is complete with zero failures. Live Docker runtime qualification (`KI01`–`KI20`, `KN01`–`KN05`) and separate legacy live qualification (`IT01`–`IT17`, `NET01`–`NET04`) remain explicitly **BLOCKED** pending an authorized Docker host/VM with available volume storage (>= 20 GiB free) and an independent client VM for `KN03`/`NET03`.
+Implementation of all KIQ-PR02 work packages (`WP02.1`–`WP02.10`), baseline defect corrections (`K01`–`K12`), independent review remediation rounds (`KIQ-PR02-FIX01`: `R01`–`R08`; `KIQ-PR02-FIX02`: `R09`–`R12`; Final Lifecycle Boundary Closure: `F01`–`F02`), static validation (`T0`: 6/6 PASS + 1 blocked `shellcheck`, `21` scripts), full unit regression (`T1`: `185/185` PASS — `98` PR01 + `24` KRaft + `36` PR02 FIX01 + `27` PR02 FIX02/Closure), and effective Compose configuration verification (`T2`: `27/27` PASS — `12` legacy + `15` KRaft) is complete with zero failures. Live Docker runtime qualification (`KI01`–`KI20`, `KN01`–`KN05`) and separate legacy live qualification (`IT01`–`IT17`, `NET01`–`NET04`) remain explicitly **BLOCKED** pending an authorized Docker host/VM with available volume storage (>= 20 GiB free) and an independent client VM for `KN03`/`NET03`.
