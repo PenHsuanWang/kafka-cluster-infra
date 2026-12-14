@@ -745,6 +745,12 @@ if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
     [[ "$fmt" == *"|"* ]] && echo "r08-proj|kraft-controller-1-metadata|'"${REPO_ROOT}"'|kraft" || echo "'"${REPO_ROOT}"'"
     exit 0
 fi
+if [ "$1" = "volume" ] && [ "$2" = "rm" ]; then
+    if [ "${MOCK_R08_RO_ON_RM:-0}" = "1" ]; then
+        chmod 500 "'"${R08_STATE}"'/identities/daemon-r08"
+    fi
+    exit 0
+fi
 exit 0
 '
 
@@ -771,17 +777,17 @@ else
     fail_test "KRF_R08_2" "Unrelated checkout identity record was deleted"
 fi
 
-# KRF_R08_3: File removal failure (read-only directory) propagates PARTIAL PURGE FAILURE (exit 1)
+# KRF_R08_3: File removal failure (directory turns read-only after volume rm) propagates PARTIAL PURGE FAILURE (exit 1)
 cat > "${R08_STATE}/identities/daemon-r08/r08-proj.json" <<EOF
 {"runtime_mode":"kraft","docker_daemon_id":"daemon-r08","project":"r08-proj","repo_root":"${REPO_ROOT}"}
 EOF
-chmod 500 "${R08_STATE}/identities/daemon-r08"
 r08_3_rc=0
 r08_3_out=""
-r08_3_out="$(KIQ_DOCKER_BIN="${R08_DIR}/docker" KIQ_STATE_DIR="$R08_STATE" \
+r08_3_out="$(MOCK_R08_RO_ON_RM=1 KIQ_DOCKER_BIN="${R08_DIR}/docker" KIQ_STATE_DIR="$R08_STATE" \
     KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="r08-proj" \
     "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "r08-proj" 2>&1)" || r08_3_rc=$?
 chmod 700 "${R08_STATE}/identities/daemon-r08"
+rm -f "${R08_STATE}/identities/daemon-r08/r08-proj.init.lock"
 if [ "$r08_3_rc" -eq 1 ] && printf "%s" "$r08_3_out" | grep -q "PARTIAL PURGE FAILURE" && \
    [ -f "${R08_STATE}/identities/daemon-r08/r08-proj.json" ]; then
     pass_test "KRF_R08_3" "Identity file removal failure reports PARTIAL PURGE FAILURE (exit 1) and preserves evidence"
@@ -1018,7 +1024,7 @@ r07_out="$(KIQ_DOCKER_BIN="${R07_DIR}/docker" KIQ_STATE_DIR="$R07_KIQ_STATE" \
 if [ "$r07_rc" -eq 3 ] && \
    printf "%s" "$r07_out" | grep -q "\[PASS   \] KI07 — Repeated startup preserved exact Cluster ID.*and persisted payload" && \
    printf "%s" "$r07_out" | grep -q "\[PASS   \] KI08 — Stop/start preserved exact Cluster ID.*and persisted Kafka payload" && \
-   printf "%s" "$r07_out" | grep -q "\[PASS   \] KI10 — Topic configs verified and exact committed consumer offset (1) survived down/up" && \
+   printf "%s" "$r07_out" | grep -q '\[PASS   \] KI10 — Topic configs verified and exact committed consumer offset mapping ({"group":"kiq-kraft-cg-runr07","offsets":{"0":1},"topic":"kiq-kraft-persist-runr07"}) survived down/up' && \
    printf "%s" "$r07_out" | grep -q "\[PASS   \] KI11 — Committed transactional record and post-abort sentinel consumed" && \
    printf "%s" "$r07_out" | grep -q "\[PASS   \] KI12 — Positive control (read_uncommitted) saw aborted record" && \
    printf "%s" "$r07_out" | grep -q "\[PASS   \] KI17 — All 3 brokers and all 3 controllers match active profile" && \

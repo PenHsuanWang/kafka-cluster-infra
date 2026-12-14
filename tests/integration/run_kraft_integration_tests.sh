@@ -465,18 +465,83 @@ kiq_compose_timeout 25 exec -T kafka-1 kafka-console-consumer \
     --bootstrap-server kafka-1:19092 --topic "$PERSIST_TOPIC" \
     --group "$PERSIST_GROUP" --from-beginning --max-messages 1 --timeout-ms 15000 >/dev/null 2>&1
 
-parse_group_committed_offset_sum() {
+# Exact canonical consumer offset mapping parser (R12):
+# Replaces aggregate offset summing with an exact sorted JSON mapping of
+# (group, topic, partition -> committed offset) so swapped partition offsets with
+# identical sums, missing committed partitions, duplicate rows, or malformed rows
+# are all rejected deterministically.
+# KIQ_R12_OFFSET_PARSER_START
+parse_group_committed_offsets() {
     local desc="$1"
-    local topic="$2"
-    printf "%s\n" "$desc" | awk -v t="$topic" '
-        $2 == t && $4 ~ /^[0-9]+$/ { sum += $4; found = 1 }
-        END { if (found) print sum; else exit 1 }
-    '
+    local expected_group="$2"
+    local expected_topic="$3"
+    python3 -c '
+import json, re, sys
+
+raw, exp_group, exp_topic = sys.argv[1:4]
+if not raw or not raw.strip():
+    print("empty consumer-group describe output", file=sys.stderr)
+    sys.exit(1)
+if re.search(r"\b(ERROR|Exception|Error:|does not exist)\b", raw):
+    print("consumer-group describe returned error output", file=sys.stderr)
+    sys.exit(1)
+
+mapping = {}
+saw_data_for_topic = False
+for line in raw.splitlines():
+    stripped = line.strip()
+    if not stripped:
+        continue
+    if stripped.startswith("GROUP ") or stripped.startswith("Consumer group "):
+        continue
+    parts = stripped.split()
+    if len(parts) < 4:
+        print(f"malformed consumer-group describe row: {stripped}", file=sys.stderr)
+        sys.exit(1)
+    grp, topic, part_s, cur_s = parts[0], parts[1], parts[2], parts[3]
+    if topic != exp_topic:
+        continue
+    saw_data_for_topic = True
+    if grp != exp_group:
+        print(f"unexpected group in row: got {grp}, expected {exp_group}", file=sys.stderr)
+        sys.exit(1)
+    if not re.fullmatch(r"[0-9]+", part_s):
+        print(f"invalid partition id in row: {part_s}", file=sys.stderr)
+        sys.exit(1)
+    if part_s in mapping:
+        print(f"duplicate partition entry for ({grp}, {topic}, {part_s})", file=sys.stderr)
+        sys.exit(1)
+    if cur_s == "-":
+        mapping[part_s] = "-"
+    elif re.fullmatch(r"[0-9]+", cur_s):
+        mapping[part_s] = int(cur_s)
+    else:
+        print(f"invalid current-offset value for partition {part_s}: {cur_s}", file=sys.stderr)
+        sys.exit(1)
+
+if not saw_data_for_topic or not mapping:
+    print(f"no partition rows found for ({exp_group}, {exp_topic})", file=sys.stderr)
+    sys.exit(1)
+
+committed_positive = [p for p, v in mapping.items() if isinstance(v, int) and v >= 1]
+if not committed_positive:
+    print(f"no committed positive offset (>=1) found for ({exp_group}, {exp_topic}): {mapping}", file=sys.stderr)
+    sys.exit(1)
+
+sorted_offsets = {k: mapping[k] for k in sorted(mapping, key=lambda x: int(x))}
+canonical = {
+    "group": exp_group,
+    "topic": exp_topic,
+    "offsets": sorted_offsets,
 }
+print(json.dumps(canonical, sort_keys=True, separators=(",", ":")))
+' "$desc" "$expected_group" "$expected_topic"
+}
+# KIQ_R12_OFFSET_PARSER_END
 
 cg_pre_desc="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-consumer-groups \
     --bootstrap-server kafka-1:19092 --describe --group "$PERSIST_GROUP" 2>&1)"
-PRE_DOWN_OFFSET="$(parse_group_committed_offset_sum "$cg_pre_desc" "$PERSIST_TOPIC" 2>/dev/null || echo "")"
+PRE_DOWN_OFFSETS="$(parse_group_committed_offsets "$cg_pre_desc" "$PERSIST_GROUP" "$PERSIST_TOPIC" 2>/dev/null || echo "")"
 
 if "${REPO_ROOT}/scripts/start-cluster.sh" --core-only; then
     cid_after="$("${REPO_ROOT}/scripts/health-check.sh" --json 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("cluster_id") or "")' 2>/dev/null || true)"
@@ -532,15 +597,15 @@ fi
 
 CURRENT_TEST_ID="KI10"
 cg_desc=""
-POST_UP_OFFSET=""
+POST_UP_OFFSETS=""
 if "${REPO_ROOT}/scripts/create-topics.sh" --verify-only && \
    cg_desc="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T kafka-1 kafka-consumer-groups \
        --bootstrap-server kafka-1:19092 --describe --group "$PERSIST_GROUP" 2>&1)" && \
-   POST_UP_OFFSET="$(parse_group_committed_offset_sum "$cg_desc" "$PERSIST_TOPIC" 2>/dev/null || echo "")" && \
-   [ -n "$PRE_DOWN_OFFSET" ] && [ "$PRE_DOWN_OFFSET" -ge 1 ] && [ "$POST_UP_OFFSET" = "$PRE_DOWN_OFFSET" ]; then
-    set_test_status "KI10" "PASS" "Topic configs verified and exact committed consumer offset (${POST_UP_OFFSET}) survived down/up"
+   POST_UP_OFFSETS="$(parse_group_committed_offsets "$cg_desc" "$PERSIST_GROUP" "$PERSIST_TOPIC" 2>/dev/null || echo "")" && \
+   [ -n "$PRE_DOWN_OFFSETS" ] && [ -n "$POST_UP_OFFSETS" ] && [ "$POST_UP_OFFSETS" = "$PRE_DOWN_OFFSETS" ]; then
+    set_test_status "KI10" "PASS" "Topic configs verified and exact committed consumer offset mapping (${POST_UP_OFFSETS}) survived down/up"
 else
-    set_test_status "KI10" "FAIL" "Topic config or exact offset survival failed (pre=${PRE_DOWN_OFFSET:-unset}, post=${POST_UP_OFFSET:-unset})"
+    set_test_status "KI10" "FAIL" "Topic config or exact committed offset mapping survival failed (pre=${PRE_DOWN_OFFSETS:-unset}, post=${POST_UP_OFFSETS:-unset})"
 fi
 
 # ==============================================================================

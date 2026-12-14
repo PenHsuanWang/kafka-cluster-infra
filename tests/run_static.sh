@@ -56,6 +56,7 @@ SHELL_SCRIPTS=(
     tests/unit/run_review_fix02_tests.sh
     tests/unit/run_kraft_unit_tests.sh
     tests/unit/run_kraft_review_fix_tests.sh
+    tests/unit/run_kraft_review_fix02_tests.sh
     tests/integration/run_integration_tests.sh
     tests/integration/run_kraft_integration_tests.sh
 )
