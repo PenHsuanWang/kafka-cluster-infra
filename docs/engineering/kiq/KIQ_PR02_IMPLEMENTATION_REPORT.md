@@ -3,8 +3,8 @@
 ## 1. Executive Summary & Verdict
 
 - **Work Package:** KIQ-PR02 — Modern Kafka & KRaft Architecture (Phase I — Infrastructure Foundation, Priority P0)
-- **Implementation Status:** Complete across all ten engineering work packages (`WP02.1`–`WP02.10`) and all twelve baseline KRaft findings (`K01`–`K12`).
-- **Qualification Status:** Local non-destructive tiers (`T0` static except unavailable `shellcheck`, `T1` unit/regression: `98` PR01 + `24` PR02 = `122/122 PASS`, `T2` effective Compose JSON: `12` legacy + `15` KRaft = `27/27 PASS`) passed with zero failures. Live Docker runtime qualification for both KRaft (`KI01`–`KI20`, `KN01`–`KN05`) and legacy ZooKeeper (`IT01`–`IT17`, `NET01`–`NET04`) remains **BLOCKED** by Docker Desktop VM `/dev/vda1` storage exhaustion (`0 MiB` free to broker UID `1000`, preventing image pull/volume writes without touching unrelated user Docker resources) and absence of a second remote client VM (`KN03`/`NET03`).
+- **Implementation Status:** Complete across all ten engineering work packages (`WP02.1`–`WP02.10`), all twelve baseline KRaft findings (`K01`–`K12`), and all eight independent review remediation findings (`KIQ-PR02-FIX01`: `R01`–`R08`; see `docs/engineering/kiq/KIQ_PR02_REVIEW_FIX_REPORT.md`).
+- **Qualification Status:** Local non-destructive tiers (`T0` static except unavailable `shellcheck`, `T1` unit/regression: `98` PR01 + `24` PR02 + `36` PR02 FIX01 = `158/158 PASS`, `T2` effective Compose JSON: `12` legacy + `15` KRaft = `27/27 PASS`) passed with zero failures. Live Docker runtime qualification for both KRaft (`KI01`–`KI20`, `KN01`–`KN05`) and legacy ZooKeeper (`IT01`–`IT17`, `NET01`–`NET04`) remains **BLOCKED** by Docker Desktop VM `/dev/vda1` storage exhaustion (`0 MiB` free to broker UID `1000`, preventing image pull/volume writes without touching unrelated user Docker resources) and absence of a second remote client VM (`KN03`/`NET03`).
 - **Overall Verdict:** **`KIQ_PR02_IMPLEMENTED_QUALIFICATION_PENDING`**
 
 ---
@@ -86,16 +86,16 @@
 - **Zero Legacy Disruption:** `docker-compose.yml` is unmodified (`git diff origin/master -- docker-compose.yml` is empty). Omitting `KAFKA_RUNTIME` preserves exact PR01 defaults, volumes, images, and exit codes.
 - **Cross-Mode Isolation:** `kiq_verify_project_identity` rejects foreign-mode containers (`com.kiq.runtime`, `zookeeper-*` vs `kafka-controller-*`, config-file mismatch), foreign-mode persistent volumes (even after `down`), and ZooKeeper operations targeting a project with a persisted KRaft identity record. `down` and `purge` no longer pass `--remove-orphans`.
 - **Graceful KRaft Shutdown:** `stop-cluster.sh stop` stops auxiliary services and brokers (`kafka-1..3`) before stopping controllers (`kafka-controller-1..3`).
-- **Auto-Format Protection:** `scripts/lib/kraft-storage.sh` audits all 6 volumes read-only BEFORE `docker compose up` so Confluent `cp-kafka`'s `--ignore-formatted` entrypoint can never silently fabricate metadata on damaged/missing previously initialized volumes.
+- **Auto-Format Protection & Guarded Lifecycle (R01–R03, R08):** Both operator-level lock-protected pre-start/pre-restart storage verification (`scripts/lib/kraft-storage.sh`) and container-level entrypoint gating (`config/kraft/guarded-entrypoint.sh` with `KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false` default and one-time container marker) ensure `make restart`, automatic container restarts, or missing/damaged metadata can never trigger silent auto-formatting. Low-level mutating `scripts/compose.sh` subcommands are blocked in KRaft mode, volume enumeration failures fail closed in both `standard` and `strict` ownership modes, remote-daemon first initialization enforces single-authoritative-operator opt-in (`KIQ_CONFIRM_SINGLE_OPERATOR_INIT=true`), and identity-record cleanup during `purge` verifies exact `(kraft, docker_daemon_id, project, repo_root)` ownership and propagates failures as `PARTIAL PURGE FAILURE`.
 
 ---
 
 ## 8. Changed Files
 
-- **Topology & Config:** `docker-compose.kraft.yml`, `.env.example`, `.env`, `config/profiles/{local-dev,integration,performance,legacy-8g}.env`, `Makefile`
+- **Topology & Config:** `docker-compose.kraft.yml`, `config/kraft/guarded-entrypoint.sh` (new), `.env.example`, `.env`, `config/profiles/{local-dev,integration,performance,legacy-8g}.env`, `Makefile`
 - **Runtime & Lifecycle Scripts:** `scripts/lib/runtime.sh`, `scripts/lib/kraft-storage.sh` (new), `scripts/compose.sh`, `scripts/preflight.sh`, `scripts/start-cluster.sh`, `scripts/health-check.sh`, `scripts/stop-cluster.sh`, `scripts/readiness-probe.sh`, `scripts/performance-test.sh`
-- **Automated Tests & Fixtures:** `tests/run_static.sh`, `tests/unit/run_kraft_unit_tests.sh` (new), `tests/configuration/test_kraft_effective_config.py` (new), `tests/fixtures/KraftTxProbe.java` (new), `tests/integration/run_kraft_integration_tests.sh` (new)
-- **Documentation & Reports:** `README.md`, `docs/engineering/kiq/KIQ_PR02_ARCHITECTURE.md` (new), `docs/engineering/kiq/KIQ_PR02_IMPLEMENTATION_REPORT.md` (new), `docs/engineering/kiq/KIQ_PR02_QUALIFICATION_REPORT.md` (new)
+- **Automated Tests & Fixtures:** `tests/run_static.sh`, `tests/unit/run_kraft_unit_tests.sh` (new), `tests/unit/run_kraft_review_fix_tests.sh` (new), `tests/configuration/test_kraft_effective_config.py` (new), `tests/fixtures/KraftTxProbe.java` (new), `tests/integration/run_kraft_integration_tests.sh` (new)
+- **Documentation & Reports:** `README.md`, `docs/engineering/kiq/KIQ_PR02_ARCHITECTURE.md` (new), `docs/engineering/kiq/KIQ_PR02_IMPLEMENTATION_REPORT.md` (new), `docs/engineering/kiq/KIQ_PR02_QUALIFICATION_REPORT.md` (new), `docs/engineering/kiq/KIQ_PR02_REVIEW_FIX_REPORT.md` (new)
 
 ---
 

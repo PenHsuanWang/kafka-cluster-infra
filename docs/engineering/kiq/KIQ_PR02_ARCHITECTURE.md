@@ -69,17 +69,25 @@ Confluent Platform 8.2 Community Software reaches End of Support on **March 4, 2
 
 Broker metadata caches and topic log segments share each broker's dedicated `kraft-broker-<n>-data` volume at `KAFKA_LOG_DIRS=/var/lib/kafka/data`, while controller Raft metadata logs reside exclusively on independent `kraft-controller-<n>-metadata` volumes (`KAFKA_METADATA_LOG_DIR=/var/lib/kafka/data`).
 
-### Seven-Case Pre-Start Safety Guard (`scripts/lib/kraft-storage.sh`)
+### Seven-Case Pre-Start Safety Guard (`scripts/lib/kraft-storage.sh`) & Guarded Entrypoint (`config/kraft/guarded-entrypoint.sh`)
 
-Because `confluentinc/cp-kafka:8.2.5`'s entrypoint automatically invokes `kafka-storage format --ignore-formatted`, `scripts/start-cluster.sh` enforces a pre-start read-only storage audit BEFORE running `docker compose up`:
+Because `confluentinc/cp-kafka:8.2.5`'s entrypoint automatically invokes `kafka-storage format --ignore-formatted`, KIQ-PR02 enforces **defense-in-depth** at both the operator lifecycle layer (`scripts/lib/kraft-storage.sh`) and the container entrypoint layer (`config/kraft/guarded-entrypoint.sh`, mounted read-only on all 6 KRaft nodes):
 
-1. **Fresh authorized project (6 empty/absent volumes, no identity record):** Acquires atomic `O_CREAT|O_EXCL` lock (`${KIQ_STATE_DIR:-~/.kiq}/identities/<daemon_id>/<project>.init.lock`), generates one 22-character UUID via `kafka-storage random-uuid`, persists `initialized=false`, boots controllers & brokers, verifies `meta.properties` (`cluster.id` and `node.id`) across all 6 volumes, then atomically marks `initialized=true`.
-2. **Valid existing storage matching persisted identity:** Reuses exact `KRAFT_CLUSTER_ID` across `stop`/`start`, `restart`, and `down`/`up` with zero destructive formatting.
-3. **Wrong stored `cluster.id` or split Cluster ID:** Rejected fail-closed before container start.
-4. **Wrong stored `node.id`:** Rejected fail-closed before container start.
-5. **Legacy/foreign volume present for project:** Rejected fail-closed (`kiq_verify_project_identity` and `kiq_kraft_prepare_identity_and_storage`).
-6. **Missing metadata in previously initialized storage (`initialized=true` with <6 formatted volumes):** Rejected fail-closed so container auto-format cannot silently fabricate replacement metadata.
-7. **Partial/interrupted initialization (`initialized=false`), `NON_EMPTY_UNFORMATTED`, `CORRUPT_META`, or untracked formatted volumes:** Preserves evidence and rejects startup with manual recovery guidance.
+- **Operator-Layer Lock-Protected Audit (`scripts/lib/kraft-storage.sh`):** Acquires an atomic `O_CREAT|O_EXCL` daemon+project lock (`${KIQ_STATE_DIR:-~/.kiq}/identities/<daemon_id>/<project>.init.lock`) **before** inspecting volumes or identity records so the complete check-and-mutate interval is race-free. First-time initialization against a remote Docker daemon requires explicit opt-in (`KIQ_CONFIRM_SINGLE_OPERATOR_INIT=true`, documenting the single-authoritative-operator contract for PR02). Volume inspection fails closed on `UNREADABLE`, `UNREADABLE_META`, `LIST_FAILED`, and `CORRUPT_META` (`version != 1`, invalid UUID, or invalid `node.id`) — never silently treating read/list failures as `EMPTY`.
+- **Container-Layer Auto-Format Guard (`config/kraft/guarded-entrypoint.sh`):** Rejects container start unless `CLUSTER_ID`, `KAFKA_NODE_ID`, and readable `/var/lib/kafka/data` match expectations. Initial formatting is permitted **only** on an explicitly empty volume when `KIQ_KRAFT_ALLOW_INITIAL_FORMAT=true` AND the container-local one-time marker (`/var/tmp/kiq-kraft-formatted.once`) does not yet exist. Automatic container restarts (`restart: unless-stopped`), `make restart` (`scripts/stop-cluster.sh restart` with `--require-initialized` and `KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false`), or damaged/missing metadata can never trigger silent auto-formatting.
+- **Guarded Lifecycle Boundary (`scripts/compose.sh` & `scripts/stop-cluster.sh`):** Low-level mutating `scripts/compose.sh` subcommands (`up`, `start`, `restart`, `run`, `create`) are blocked in KRaft mode while read-only/diagnostic subcommands (`config`, `ps`, `logs`, `exec`, `top`, `images`, `port`, `pull`) remain available. `make restart` executes through `scripts/stop-cluster.sh restart` (full pre-restart storage audit -> ordered graceful stop -> guarded start). `purge` verifies exact `(kraft, docker_daemon_id, project, repo_root)` ownership before removing the persisted identity record and reports `PARTIAL PURGE FAILURE` (`exit 1`) if cleanup is incomplete.
+
+1. **Fresh authorized project (6 empty/absent volumes, no identity record):** Under the daemon+project lock, generates one 22-character UUID via `kafka-storage random-uuid`, persists `initialized=false` (propagating write failures), boots controllers & brokers with `KIQ_KRAFT_ALLOW_INITIAL_FORMAT=true`, verifies `meta.properties` (`cluster.id` and `node.id`) across all 6 volumes, then atomically marks `initialized=true` (preserving lock & evidence on finalization write failure).
+2. **Valid existing storage matching persisted identity:** Reuses exact `KRAFT_CLUSTER_ID` with `KIQ_KRAFT_ALLOW_INITIAL_FORMAT=false` across `stop`/`start`, guarded `restart`, and `down`/`up` with zero destructive formatting.
+3. **Wrong stored `cluster.id` or split Cluster ID:** Rejected fail-closed before container start and inside the container entrypoint.
+4. **Wrong stored `node.id`:** Rejected fail-closed before container start and inside the container entrypoint.
+5. **Legacy/foreign volume present for project (or failed `docker volume ls`):** Rejected fail-closed in both `standard` and `strict` `kiq_verify_project_identity` modes and inside `kiq_kraft_prepare_identity_and_storage`.
+6. **Missing metadata in previously initialized storage (`initialized=true` with <6 formatted volumes):** Rejected fail-closed at both operator start/restart and container entrypoint so auto-format cannot silently fabricate replacement metadata.
+7. **Partial/interrupted initialization (`initialized=false`), `NON_EMPTY_UNFORMATTED`, `UNREADABLE`, `LIST_FAILED`, `CORRUPT_META`, or untracked formatted volumes:** Preserves lock/evidence and rejects startup with manual recovery guidance.
+
+### Core-Only vs. Full Preflight Separation (`scripts/preflight.sh`)
+
+`scripts/preflight.sh --core-only` (propagated automatically from `scripts/start-cluster.sh --core-only` and `tests/integration/run_kraft_integration_tests.sh`) evaluates only mandatory core Kafka images, memory budgets (`9216 MiB` vs `9984 MiB` in KRaft `local-dev`), and host ports (`6` vs `8`), recording unavailable optional auxiliary UI/JMX images as `auxiliary_images: WARNING` without weakening mandatory Kafka image, storage, or daemon-identity checks.
 
 ---
 
