@@ -3,13 +3,13 @@
 ## A. Executive Summary
 
 - **Work Package:** KIQ-PR01 — Runtime & Configuration Hardening (Phase I — Infrastructure Foundation, Priority P0)
-- **Implementation Status:** Complete (all ten work items WP01.1–WP01.10 implemented; all confirmed baseline defects F01–F18 and independent review findings R01–R09 addressed — see [KIQ_PR01_REVIEW_FIX_REPORT.md](KIQ_PR01_REVIEW_FIX_REPORT.md))
+- **Implementation Status:** Complete (all ten work items WP01.1–WP01.10 implemented; baseline defects F01–F18 and independent review findings R01–R15 addressed — see [KIQ_PR01_REVIEW_FIX_REPORT.md](KIQ_PR01_REVIEW_FIX_REPORT.md) and [KIQ_PR01_REVIEW_FIX02_REPORT.md](KIQ_PR01_REVIEW_FIX02_REPORT.md))
 - **Qualification Status:**
   - T0 Static Validation: 6 PASS, 0 FAIL, 1 BLOCKED (`shellcheck` not installed)
-  - T1 Unit Regression Tests (`UT01`–`UT24` + `RF_R01_1`–`RF_R09_4`): 66 PASS, 0 FAIL
+  - T1 Unit Regression Tests (`UT01`–`UT24` + `RF_R01`–`RF_R09` + `RF2_R10`–`RF2_R15`): 94 PASS, 0 FAIL
   - T2 Effective Configuration Tests (`CT01`–`CT12`): 12 PASS, 0 FAIL
-  - T3 Real Docker Runtime Integration (`IT01`–`IT17`): BLOCKED by Docker Desktop VM `/dev/vda1` storage exhaustion (`0 MiB` available to non-root broker UID 1000; unrelated user images/volumes/build cache intentionally preserved per Section 15)
-  - T4 Connectivity Qualification (`NET01`–`NET04`): BLOCKED (`NET01`/`NET02`/`NET04` live broker blocked by Docker VM storage; `NET03` blocked by absence of an independent remote VM; `NET04` endpoint-rejection logic verified via unit tests `UT24` and `RF_R05_*`)
+  - T3 Real Docker Runtime Integration (`IT01`–`IT17`): BLOCKED by Docker Desktop VM `/dev/vda1` storage exhaustion (`0 MiB` available to non-root broker UID 1000; unrelated user images/volumes/build cache intentionally preserved)
+  - T4 Connectivity Qualification (`NET01`–`NET04`): BLOCKED (`NET01`/`NET02`/`NET04` live broker blocked by Docker VM storage; `NET03` blocked by absence of an independent remote VM)
 - **Overall Verdict:** **`KIQ_PR01_IMPLEMENTED_QUALIFICATION_PENDING`**
 
 ---

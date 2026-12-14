@@ -2,7 +2,7 @@
 
 ## A. Test Environment
 
-- **Execution Timestamp (UTC):** `2026-12-14T05:44:09Z` (re-verified after KIQ-PR01-FIX review remediation `R01`–`R09`)
+- **Execution Timestamp (UTC):** `2026-12-14T12:25:00Z` (re-verified after KIQ-PR01-FIX02 review remediation `R10`–`R15`)
 - **Host OS & CPU Architecture:** macOS (`Darwin 25.5.0`, `arm64`)
 - **Docker Engine:** Client `29.1.3` (`darwin/arm64`) / Server Docker Desktop `4.70.0` Engine `29.4.0` (`linux/arm64`)
 - **Docker Compose:** Plugin `v5.1.2` (`docker compose`); standalone `docker-compose` `5.0.1` also present
@@ -27,10 +27,10 @@
 | Test Tier | Passed | Failed | Blocked | Not Run | Skipped | Notes |
 |---|---:|---:|---:|---:|---:|---|
 | Static (`T0`) | 6 | 0 | 1 | 0 | 0 | `T0.7` ShellCheck blocked (binary unavailable) |
-| Unit (`T1`: `UT01`–`UT24` + `RF_R01`–`RF_R09`) | 66 | 0 | 0 | 0 | 0 | 24 baseline unit + 42 review-remediation regression tests (mocked) |
+| Unit (`T1`: `UT01`–`UT24` + `RF_R01`–`RF_R09` + `RF2_R10`–`RF2_R15`) | 94 | 0 | 0 | 0 | 0 | 24 baseline + 42 round-1 + 28 round-2 regression tests (mocked) |
 | Configuration (`T2`: `CT01`–`CT12`) | 12 | 0 | 0 | 0 | 0 | Inspected effective `docker compose config --format json` |
 | Runtime (`T3`: `IT01`–`IT17`) | 0 | 0 | 17 | 0 | 0 | Clean-shell runner exited `3` (`QUALIFICATION_PENDING`) due to Docker VM `/dev/vda1` 0 bytes free |
-| Connectivity (`T4`: `NET01`–`NET04`) | 0 | 0 | 4 | 0 | 0 | Live broker blocked by Docker VM storage; `NET03` also lacks independent VM (`NET04` logic verified in `UT24`/`RF_R05_*`) |
+| Connectivity (`T4`: `NET01`–`NET04`) | 0 | 0 | 4 | 0 | 0 | Live broker blocked by Docker VM storage; `NET03` also lacks independent VM |
 
 > Note: Mocked unit tests (`UT01`–`UT24`) are strictly separated from live runtime tests (`IT01`–`IT17`, `NET01`–`NET04`) and are never counted as real Kafka runtime evidence.
 
@@ -51,20 +51,20 @@
 | AC09 | Startup arithmetic/control-flow regression fixed | **PASS** | `T0.4`, `UT01` | Reproduced F03 in Linux Bash 4.4.20; replaced with `VAR=$((VAR + 1))` | Zero `((var++))` in `scripts/` |
 | AC10 | Startup has bounded deadlines and nonzero failure behavior | **PASS** | `UT02`, `UT03`, `UT04` | Timeout returns nonzero without success banner; hanging command killed at 2s (`rc=124`) | 11-stage workflow |
 | AC11 | Three ZooKeeper nodes and three brokers start successfully on clean test volumes | **BLOCKED** | `IT01`–`IT03` | Blocked at live preflight (`docker_storage` FATAL: 0 MiB free on `/dev/vda1`) | Must be executed on host with free Docker volume space |
-| AC12 | Strict health verifies ensemble, brokers, metadata, and partition health | **PASS** | `UT05`, `UT06`, `UT21`, `UT22`, live `health-check.sh --json` | Verified JSON schema, ZK `srvr` modes, broker IDs, Cluster ID, URP/offline/under-min-ISR | Live healthy-cluster verification pending `IT04` |
+| AC12 | Strict health verifies ensemble, brokers, metadata, and partition health | **BLOCKED** | `IT04` (`UT05`/`UT06`/`UT21`/`UT22`/`RF_R09_1`–`2` PASS) | Implementation & mocked logic PASS; live healthy-cluster check (`IT04`) blocked by Docker VM storage | Separated implementation vs live runtime per R15 |
 | AC13 | Failed diagnostic queries cannot produce false HEALTHY results | **PASS** | `UT05`, `UT06` | Failed URP query returns `UNKNOWN` (exit `2`); valid 0 URP returns `HEALTHY` (exit `0`) | Fail-closed |
 | AC14 | Broker outage produces a nonzero strict health result | **BLOCKED** | `IT12` (`UT21` PASS) | Logic verified in `UT21` (`DEGRADED`, exit `1`); live `IT12` blocked by Docker VM storage | Requires live runtime execution |
 | AC15 | Broker restart restores full health | **BLOCKED** | `IT13` | Scripted in `run_integration_tests.sh`; blocked by Docker VM storage | Requires live runtime execution |
 | AC16 | Real produce/consume readiness probe passes | **BLOCKED** | `IT05` (`UT02` PASS) | Probe implemented & unit-verified; live `IT05` blocked by Docker VM storage | Requires live runtime execution |
 | AC17 | Negative readiness probe tests return nonzero | **PASS** | `UT18`, `UT19`, `UT24` | Payload mismatch, consume timeout, wildcard `0.0.0.0`, and unreachable endpoint all exit `1` | Deterministic exit codes |
-| AC18 | Probe resources are uniquely identified and safely cleaned | **PASS** | `UT18`, `UT20` (`IT15` BLOCKED) | Reserved `kiq-readiness-probe-<run_id>` prefix; rejects shell metacharacters; single-topic delete only | Live verification pending `IT15` |
-| AC19 | JVM heap and runtime resource configuration are effective | **PASS** | `CT04`, `CT08`, live `preflight.sh` (`IT14` BLOCKED) | Effective `KAFKA_HEAP_OPTS`, `mem_limit`, `cpus` verified in rendered JSON; `legacy-8g` caught by preflight | Live `docker inspect` pending `IT14` |
+| AC18 | Probe resources are uniquely identified and safely cleaned | **BLOCKED** | `IT15` (`UT18`/`UT20`/`RF2_R11_1`–`4` PASS) | Implementation & mocked cleanup PASS; live `IT15` blocked by Docker VM storage | Separated implementation vs live runtime per R15 |
+| AC19 | JVM heap and runtime resource configuration are effective | **BLOCKED** | `IT14` (`CT04`/`CT08` PASS) | Effective Compose config & `legacy-8g` preflight PASS; live `docker inspect` (`IT14`) blocked by Docker VM storage | Separated implementation vs live runtime per R15 |
 | AC20 | Preflight checks actual Docker environment and relevant storage | **PASS** | Live `preflight.sh --json`, `UT23` | Caught real Docker Desktop VM `/dev/vda1` `0 MiB` free + `redis_default` subnet conflict + `legacy-8g` RAM overflow | Direct live proof |
 | AC21 | Unknown resource information is reported accurately | **PASS** | `UT23` | Reports `UNKNOWN` when Docker storage cannot be probed; never substitutes client repo `df .` | Verified in JSON output |
 | AC22 | Existing durability baseline remains unchanged | **PASS** | `CT11` | `RF=3`, `min.insync.replicas=2`, internal topic RF=3, `auto.create.topics.enable=false` across all 4 profiles | Preserved verbatim |
 | AC23 | Stop, restart, and down preserve existing persistent data | **BLOCKED** | `IT10`, `IT11`, `IT16` (`UT14` PASS) | `UT14` proves `stop`/`down` never pass `-v`; live persistence tests blocked by Docker VM storage | Requires live runtime execution |
-| AC24 | Destructive purge requires explicit authorization and verified ownership | **PASS** | `UT13`, `UT15`, `UT16`, live `make clean` (`IT17` BLOCKED) | Rejected missing/mismatched `CONFIRM_PROJECT`, wrong `working_dir`, and external/unrelated volumes | Verified live + mocked |
-| AC25 | Existing topic configuration drift is detected | **PASS** | `UT17` (`IT09` BLOCKED) | Detected partition count & `min.insync.replicas` drift without `--delete`/`--alter` | Live check pending `IT09` |
+| AC24 | Destructive purge requires explicit authorization and verified ownership | **BLOCKED** | `IT17` (`UT13`/`UT15`/`UT16`/`RF_R03_1`–`6`/`RF2_R12_1`–`6` PASS) | Fail-closed purge & live `make clean` rejection PASS; live disposable volume purge (`IT17`) blocked by Docker VM storage | Separated implementation vs live runtime per R15 |
+| AC25 | Existing topic configuration drift is detected | **BLOCKED** | `IT09` (`UT17`/`RF2_R15_1`–`2` PASS) | Mocked drift & restoration PASS; live `IT09` blocked by Docker VM storage | Separated implementation vs live runtime per R15 |
 | AC26 | Kafka UI invalid integration configuration is corrected | **PASS** | `CT01` | `KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS` absent in rendered JSON; `METRICS_TYPE=JMX` set | Verified in rendered JSON |
 | AC27 | Auxiliary images have reproducible version references | **PASS** | `CT01`, `UT08`, `docker pull` | Pinned `provectuslabs/kafka-ui:v0.7.2` and `bitnamilegacy/jmx-exporter:1.4.0` pulled with multi-arch digests | `:latest` rejected by validation |
 | AC28 | Performance-test setup errors are not silently accepted | **PASS** | Code audit + `T0.2` | Removed `2>/dev/null \|\| true` in `scripts/performance-test.sh` and `stress-test/run_stress_test.sh`; added topic RF/partition check | Project-scoped Compose exec |
@@ -183,4 +183,4 @@ make test-integration
 
 **`KIQ_PR01_IMPLEMENTED_QUALIFICATION_PENDING`**
 
-Implementation of all KIQ-PR01 work packages (`WP01.1`–`WP01.10`) and independent review remediations (`R01`–`R09`), static checks (`T0` except unavailable `shellcheck`), unit regression tests (`T1`: 66/66 PASS), and effective configuration tests (`T2`: 12/12 PASS) is complete. Live Docker runtime qualification (`IT01`–`IT17`, `NET01`–`NET04`) and independent remote VM verification (`NET03`) remain explicitly **BLOCKED** pending an execution host with available Docker volume storage and a second client VM. See [KIQ_PR01_REVIEW_FIX_REPORT.md](KIQ_PR01_REVIEW_FIX_REPORT.md) for the complete review remediation evidence.
+Implementation of all KIQ-PR01 work packages (`WP01.1`–`WP01.10`) and independent review remediations (`R01`–`R15`), static checks (`T0` except unavailable `shellcheck`), unit regression tests (`T1`: 94/94 PASS), and effective configuration tests (`T2`: 12/12 PASS) is complete. Re-audited AC totals: `19 PASS`, `13 BLOCKED`, `0 FAIL`. Live Docker runtime qualification (`IT01`–`IT17`, `NET01`–`NET04`) remains explicitly **BLOCKED** pending an execution host with available Docker volume storage and a second client VM. See [KIQ_PR01_REVIEW_FIX_REPORT.md](KIQ_PR01_REVIEW_FIX_REPORT.md) and [KIQ_PR01_REVIEW_FIX02_REPORT.md](KIQ_PR01_REVIEW_FIX02_REPORT.md) for complete remediation evidence.

@@ -26,8 +26,9 @@
 ## Prerequisites
 
 - **Docker Engine** 20.10+
-- **Docker Compose v2+** plugin (`docker compose` — preferred). Standalone `docker-compose` v2+ is supported only as a documented fallback; legacy Compose v1.x is rejected.
-- **Python 3.10+** (standard library only, used for JSON output and effective configuration tests)
+- **Docker Compose v2+** plugin (`docker compose` — preferred). Standalone `docker-compose` v2+ is supported as a fallback with `DOCKER_CONTEXT` endpoint propagation; legacy Compose v1.x is rejected.
+- **Python 3.10+** (standard library only, required for JSON output, effective configuration tests, and portable stdin-safe process-group timeout enforcement when GNU `timeout`/`gtimeout` is absent)
+- **Fresh Docker host image preparation:** Run `make pull` (or `docker pull confluentinc/cp-kafka:7.5.0`) before `make preflight` so daemon-side volume storage capacity can be authoritatively verified without needing `PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true`.
 - **Host / Docker VM resources** (select a matching preset in `config/profiles/`):
 
 | Profile | Kafka Broker Heap | Kafka Container Limit | ZooKeeper Heap / Limit | Suggested Host/VM RAM |
@@ -112,7 +113,7 @@ Verify external connectivity from a remote VM using the pinned Kafka client cont
 | `make stop` | Graceful `docker compose stop` (non-interactive) | Preserved |
 | `make restart` | Project-scoped `docker compose restart` | Preserved |
 | `make down` | Remove project containers and network only (`docker compose down`) | Preserved |
-| `make purge CONFIRM_PROJECT=<exact-project-name>` | Explicitly removes ONLY verified project-owned volumes | **Deleted (guarded)** |
+| `make purge CONFIRM_PROJECT=<exact-project-name>` | Explicitly removes ONLY verified project-owned volumes (for volume-only `down`-ed clusters without checkout labels, also pass `CONFIRM_VOLUME_ONLY=true`) | **Deleted (guarded)** |
 | `make clean CONFIRM_PROJECT=<exact-project-name>` | Guarded alias for `make purge` (refuses to run without `CONFIRM_PROJECT`) | **Deleted (guarded)** |
 
 ---
