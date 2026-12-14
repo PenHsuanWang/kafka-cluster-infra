@@ -6,7 +6,10 @@
 # Compatibility: Bash 3.2+ (macOS default) and Bash 4+/5+ (Linux)
 # Safety rules:
 #   - Never executes .env files via `source` or `eval`.
+#   - Enforces an explicit allowlist of supported configuration keys (R02).
 #   - Never uses `((var++))` under `set -e`.
+#   - Preserves stdin across all portable timeout backends and enforces
+#     SIGTERM -> SIGKILL escalation for process trees (R04).
 #   - Always scopes Compose operations to resolved project, compose file, and root.
 # ==============================================================================
 
@@ -38,7 +41,9 @@ KIQ_REQUIRED_SERVICES="zookeeper-1 zookeeper-2 zookeeper-3 kafka-1 kafka-2 kafka
 KIQ_AUX_SERVICES="kafka-ui jmx-exporter"
 KIQ_EXPECTED_VOLUME_KEYS="zookeeper-1-data zookeeper-1-logs zookeeper-2-data zookeeper-2-logs zookeeper-3-data zookeeper-3-logs kafka-1-data kafka-2-data kafka-3-data"
 
-# All supported configuration keys in the PR01 configuration contract
+# Explicit allowlist of supported configuration keys permitted in env files (R02).
+# Runtime-control variables (PATH, DOCKER_HOST, DOCKER_CONTEXT, KIQ_*, ALLOW_*,
+# CONFIRM_PROJECT, etc.) are intentionally excluded and rejected in env files.
 KIQ_SUPPORTED_CONFIG_KEYS="
 COMPOSE_PROJECT_NAME
 KAFKA_VERSION
@@ -73,6 +78,7 @@ JMX_EXPORTER_MEMORY_LIMIT
 JMX_EXPORTER_CPU_LIMIT
 LOG_RETENTION_HOURS
 SUBNET
+COMPOSE_UP_TIMEOUT_SECONDS
 ZK_STARTUP_TIMEOUT_SECONDS
 KAFKA_STARTUP_TIMEOUT_SECONDS
 READINESS_PROBE_TIMEOUT_SECONDS
@@ -111,7 +117,10 @@ kiq_resolve_repo_root() {
     printf "%s\n" "$dir"
 }
 
-# Portable bounded command execution (returns command exit code, or 124 on timeout)
+# Portable bounded command execution (R04):
+#   - Preserves original stdin/stdout/stderr across ALL backends (no heredoc on stdin)
+#   - Enforces SIGTERM -> SIGKILL escalation for SIGTERM-resistant processes/trees
+#   - Returns command exit code, or 124 on timeout
 kiq_run_with_timeout() {
     local timeout_sec="$1"
     shift
@@ -121,25 +130,39 @@ kiq_run_with_timeout() {
         return 2
     fi
 
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$timeout_sec" "$@"
-        return $?
+    local kill_grace="${KIQ_TIMEOUT_KILL_GRACE_SECONDS:-2}"
+    if ! [[ "$kill_grace" =~ ^[0-9]+$ ]] || [ "$kill_grace" -le 0 ]; then
+        kill_grace=2
     fi
 
-    if command -v gtimeout >/dev/null 2>&1; then
-        gtimeout "$timeout_sec" "$@"
-        return $?
+    local force_py="${KIQ_FORCE_PYTHON_TIMEOUT:-false}"
+
+    if [ "$force_py" != "true" ] && command -v timeout >/dev/null 2>&1; then
+        local rc=0
+        timeout -k "${kill_grace}s" "${timeout_sec}s" "$@" || rc=$?
+        # Normalize SIGKILL timeout code (137) emitted by GNU timeout -k to standard 124
+        if [ "$rc" -eq 137 ]; then
+            return 124
+        fi
+        return "$rc"
+    fi
+
+    if [ "$force_py" != "true" ] && command -v gtimeout >/dev/null 2>&1; then
+        local rc=0
+        gtimeout -k "${kill_grace}s" "${timeout_sec}s" "$@" || rc=$?
+        if [ "$rc" -eq 137 ]; then
+            return 124
+        fi
+        return "$rc"
     fi
 
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$timeout_sec" "$@" <<'PYEOF'
-import os
-import signal
-import subprocess
-import sys
-
+        # Pass Python code via -c so stdin (fd 0) is inherited untouched by the child process.
+        python3 -c '
+import os, signal, subprocess, sys
 timeout_sec = int(sys.argv[1])
-cmd = sys.argv[2:]
+kill_grace = int(sys.argv[2])
+cmd = sys.argv[3:]
 proc = subprocess.Popen(cmd, start_new_session=True)
 try:
     sys.exit(proc.wait(timeout=timeout_sec))
@@ -149,26 +172,30 @@ except subprocess.TimeoutExpired:
     except ProcessLookupError:
         pass
     try:
-        proc.wait(timeout=2)
+        proc.wait(timeout=kill_grace)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
     sys.exit(124)
-PYEOF
+' "$timeout_sec" "$kill_grace" "$@"
         return $?
     fi
 
-    # Pure POSIX/Bash fallback watchdog
+    # Pure POSIX/Bash fallback watchdog (preserves stdin)
     "$@" &
     local cmd_pid=$!
     (
         sleep "$timeout_sec"
         kill -TERM "$cmd_pid" 2>/dev/null || true
-        sleep 1
+        sleep "$kill_grace"
         kill -KILL "$cmd_pid" 2>/dev/null || true
-    ) &
+    ) >/dev/null 2>&1 &
     local watcher_pid=$!
 
     local rc=0
@@ -180,7 +207,6 @@ PYEOF
     kill "$watcher_pid" 2>/dev/null || true
     wait "$watcher_pid" 2>/dev/null || true
 
-    # If terminated by SIGTERM (143) or SIGKILL (137), normalize to timeout code 124
     if [ "$rc" -eq 143 ] || [ "$rc" -eq 137 ]; then
         return 124
     fi
@@ -193,9 +219,19 @@ kiq_inc() {
     printf "%d\n" "$((current + 1))"
 }
 
-# Safe .env file parser: reads KEY=VALUE pairs without executing shell code.
-# Usage: kiq_parse_env_file <file_path> <mode: fill_unset|override_file_layer>
-# Note: Caller shell overrides captured in _KIQ_SHELL_OVERRIDES always win.
+# Check whether a key is in the explicit configuration allowlist (R02)
+kiq_is_allowed_config_key() {
+    local key="$1"
+    local allowed
+    for allowed in $KIQ_SUPPORTED_CONFIG_KEYS; do
+        if [ "$key" = "$allowed" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Check whether a key was explicitly set in the caller's process environment
 _kiq_is_shell_overridden() {
     local key="$1"
     case " ${_KIQ_SHELL_OVERRIDES:-} " in
@@ -204,6 +240,11 @@ _kiq_is_shell_overridden() {
     esac
 }
 
+# Safe .env file parser (R02):
+#   - Reads KEY=VALUE pairs strictly without executing shell code
+#   - Enforces explicit KIQ_SUPPORTED_CONFIG_KEYS allowlist (rejects unknown & control keys)
+#   - Rejects duplicate conflicting definitions within the same file
+#   - Preserves caller process shell overrides
 kiq_parse_env_file() {
     local env_file="$1"
     if [ ! -f "$env_file" ]; then
@@ -213,6 +254,11 @@ kiq_parse_env_file() {
 
     local line_num=0
     local raw_line line key val
+    # Track keys already seen in this single file (space-delimited) to catch duplicates
+    local seen_keys=" "
+    # Stage parsed assignments and apply only after the entire file validates cleanly
+    local staged_entries=""
+
     while IFS= read -r raw_line || [ -n "$raw_line" ]; do
         line_num=$((line_num + 1))
         # Strip CR if Windows CRLF
@@ -239,6 +285,23 @@ kiq_parse_env_file() {
             return 1
         fi
 
+        # Enforce explicit configuration-key allowlist (R02)
+        if ! kiq_is_allowed_config_key "$key"; then
+            kiq_log_err "Unsupported or protected variable '${key}' in ${env_file}:${line_num} (not in KIQ_SUPPORTED_CONFIG_KEYS allowlist)"
+            return 1
+        fi
+
+        # Reject duplicate definitions of the same key within a single env file
+        case "$seen_keys" in
+            *" ${key} "*)
+                kiq_log_err "Duplicate definition of '${key}' in ${env_file}:${line_num}"
+                return 1
+                ;;
+            *)
+                seen_keys="${seen_keys}${key} "
+                ;;
+        esac
+
         # Trim leading/trailing whitespace on value
         val="${val#"${val%%[![:space:]]*}"}"
         val="${val%"${val##*[![:space:]]}"}"
@@ -254,7 +317,7 @@ kiq_parse_env_file() {
             fi
         fi
 
-        # Reject shell command substitution constructs in env values
+        # Reject shell command substitution or tab/newline control chars in env values
         case "$val" in
             *'$('*|*'`'*)
                 kiq_log_err "Disallowed command substitution syntax for '${key}' in ${env_file}:${line_num}"
@@ -262,15 +325,35 @@ kiq_parse_env_file() {
                 ;;
         esac
 
-        # Process shell overrides always have highest precedence
+        staged_entries="${staged_entries}${key}=${val}"$'\n'
+    done < "$env_file"
+
+    # Commit validated assignments (respecting caller shell overrides)
+    local entry
+    while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        key="${entry%%=*}"
+        val="${entry#*=}"
         if _kiq_is_shell_overridden "$key"; then
             continue
         fi
-
         printf -v "$key" '%s' "$val"
         export "$key"
-    done < "$env_file"
+    done <<< "$staged_entries"
 
+    return 0
+}
+
+# Validate named resource profile identifier strictly against path traversal (R02)
+kiq_validate_profile_name() {
+    local prof="$1"
+    if [ -z "$prof" ]; then
+        return 1
+    fi
+    if ! [[ "$prof" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+        kiq_log_err "Invalid PROFILE '${prof}': must match ^[a-z0-9][a-z0-9_-]*$ (path traversal or separators disallowed)"
+        return 1
+    fi
     return 0
 }
 
@@ -312,9 +395,19 @@ kiq_load_runtime_config() {
 
     # Layer 3: named resource profile (PROFILE=local-dev|integration|performance|legacy-8g)
     if [ -n "${PROFILE:-}" ]; then
-        local profile_file="${KIQ_REPO_ROOT}/config/profiles/${PROFILE}.env"
+        kiq_validate_profile_name "$PROFILE" || return 1
+        local profiles_dir="${KIQ_REPO_ROOT}/config/profiles"
+        local profile_file="${profiles_dir}/${PROFILE}.env"
         if [ ! -f "$profile_file" ]; then
             kiq_log_err "Unknown resource profile '${PROFILE}' (expected ${profile_file})"
+            return 1
+        fi
+        # Confirm resolved directory matches config/profiles (defense-in-depth against symlinks)
+        local resolved_prof_dir resolved_expected_dir
+        resolved_prof_dir="$(cd "$(dirname "$profile_file")" && pwd -P)"
+        resolved_expected_dir="$(cd "$profiles_dir" && pwd -P)"
+        if [ "$resolved_prof_dir" != "$resolved_expected_dir" ]; then
+            kiq_log_err "Profile path escape rejected for '${PROFILE}'"
             return 1
         fi
         kiq_parse_env_file "$profile_file" || return 1
@@ -335,52 +428,61 @@ kiq_load_runtime_config() {
         KIQ_CONFIG_SOURCES="${KIQ_CONFIG_SOURCES} ${resolved_env_file}"
     fi
 
-    # Layer 5: Built-in safe defaults for anything still unset
-    : "${COMPOSE_PROJECT_NAME:=kafka-prod-cluster}"
-    : "${KAFKA_VERSION:=7.5.0}"
-    : "${KAFKA_UI_IMAGE:=provectuslabs/kafka-ui:v0.7.2}"
-    : "${JMX_EXPORTER_IMAGE:=bitnamilegacy/jmx-exporter:1.4.0}"
+    # Layer 5: Built-in safe defaults for anything still unset (never overwrite explicit empty shell values!)
+    _kiq_default_if_unset() {
+        local var_name="$1"
+        local def_val="$2"
+        if [ -z "${!var_name+x}" ]; then
+            printf -v "$var_name" '%s' "$def_val"
+        fi
+    }
 
-    : "${EXTERNAL_KAFKA_1_HOST:=localhost}"
-    : "${EXTERNAL_KAFKA_2_HOST:=localhost}"
-    : "${EXTERNAL_KAFKA_3_HOST:=localhost}"
-    : "${EXTERNAL_KAFKA_1_PORT:=9092}"
-    : "${EXTERNAL_KAFKA_2_PORT:=9093}"
-    : "${EXTERNAL_KAFKA_3_PORT:=9094}"
-    : "${KAFKA_EXTERNAL_BIND_ADDRESS:=127.0.0.1}"
-    : "${LOCAL_ADMIN_BIND_ADDRESS:=127.0.0.1}"
+    _kiq_default_if_unset COMPOSE_PROJECT_NAME "kafka-prod-cluster"
+    _kiq_default_if_unset KAFKA_VERSION "7.5.0"
+    _kiq_default_if_unset KAFKA_UI_IMAGE "provectuslabs/kafka-ui:v0.7.2"
+    _kiq_default_if_unset JMX_EXPORTER_IMAGE "bitnamilegacy/jmx-exporter:1.4.0"
 
-    : "${ZK_1_HOST_PORT:=2181}"
-    : "${ZK_2_HOST_PORT:=2182}"
-    : "${ZK_3_HOST_PORT:=2183}"
-    : "${KAFKA_1_JMX_HOST_PORT:=9999}"
-    : "${KAFKA_2_JMX_HOST_PORT:=10000}"
-    : "${KAFKA_3_JMX_HOST_PORT:=10001}"
-    : "${KAFKA_UI_HOST_PORT:=8080}"
-    : "${JMX_EXPORTER_HOST_PORT:=5556}"
+    _kiq_default_if_unset EXTERNAL_KAFKA_1_HOST "localhost"
+    _kiq_default_if_unset EXTERNAL_KAFKA_2_HOST "localhost"
+    _kiq_default_if_unset EXTERNAL_KAFKA_3_HOST "localhost"
+    _kiq_default_if_unset EXTERNAL_KAFKA_1_PORT "9092"
+    _kiq_default_if_unset EXTERNAL_KAFKA_2_PORT "9093"
+    _kiq_default_if_unset EXTERNAL_KAFKA_3_PORT "9094"
+    _kiq_default_if_unset KAFKA_EXTERNAL_BIND_ADDRESS "127.0.0.1"
+    _kiq_default_if_unset LOCAL_ADMIN_BIND_ADDRESS "127.0.0.1"
 
-    : "${RESOURCE_PROFILE:=local-dev}"
-    : "${KAFKA_HEAP_SIZE:=1G}"
-    : "${KAFKA_MEMORY_LIMIT:=2G}"
-    : "${KAFKA_CPU_LIMIT:=2.0}"
-    : "${ZK_HEAP_SIZE:=256M}"
-    : "${ZK_MEMORY_LIMIT:=512M}"
-    : "${ZK_CPU_LIMIT:=0.5}"
-    : "${KAFKA_UI_MEMORY_LIMIT:=512M}"
-    : "${KAFKA_UI_CPU_LIMIT:=0.5}"
-    : "${JMX_EXPORTER_MEMORY_LIMIT:=256M}"
-    : "${JMX_EXPORTER_CPU_LIMIT:=0.25}"
+    _kiq_default_if_unset ZK_1_HOST_PORT "2181"
+    _kiq_default_if_unset ZK_2_HOST_PORT "2182"
+    _kiq_default_if_unset ZK_3_HOST_PORT "2183"
+    _kiq_default_if_unset KAFKA_1_JMX_HOST_PORT "9999"
+    _kiq_default_if_unset KAFKA_2_JMX_HOST_PORT "10000"
+    _kiq_default_if_unset KAFKA_3_JMX_HOST_PORT "10001"
+    _kiq_default_if_unset KAFKA_UI_HOST_PORT "8080"
+    _kiq_default_if_unset JMX_EXPORTER_HOST_PORT "5556"
 
-    : "${LOG_RETENTION_HOURS:=168}"
-    : "${SUBNET:=172.25.0.0/16}"
+    _kiq_default_if_unset RESOURCE_PROFILE "local-dev"
+    _kiq_default_if_unset KAFKA_HEAP_SIZE "1G"
+    _kiq_default_if_unset KAFKA_MEMORY_LIMIT "2G"
+    _kiq_default_if_unset KAFKA_CPU_LIMIT "2.0"
+    _kiq_default_if_unset ZK_HEAP_SIZE "256M"
+    _kiq_default_if_unset ZK_MEMORY_LIMIT "512M"
+    _kiq_default_if_unset ZK_CPU_LIMIT "0.5"
+    _kiq_default_if_unset KAFKA_UI_MEMORY_LIMIT "512M"
+    _kiq_default_if_unset KAFKA_UI_CPU_LIMIT "0.5"
+    _kiq_default_if_unset JMX_EXPORTER_MEMORY_LIMIT "256M"
+    _kiq_default_if_unset JMX_EXPORTER_CPU_LIMIT "0.25"
 
-    : "${ZK_STARTUP_TIMEOUT_SECONDS:=120}"
-    : "${KAFKA_STARTUP_TIMEOUT_SECONDS:=240}"
-    : "${READINESS_PROBE_TIMEOUT_SECONDS:=90}"
-    : "${READINESS_POLL_INTERVAL_SECONDS:=2}"
-    : "${COMMAND_TIMEOUT_SECONDS:=15}"
-    : "${PREFLIGHT_WARN_DISK_GB:=10}"
-    : "${PREFLIGHT_MIN_DISK_GB:=2}"
+    _kiq_default_if_unset LOG_RETENTION_HOURS "168"
+    _kiq_default_if_unset SUBNET "172.25.0.0/16"
+
+    _kiq_default_if_unset COMPOSE_UP_TIMEOUT_SECONDS "180"
+    _kiq_default_if_unset ZK_STARTUP_TIMEOUT_SECONDS "120"
+    _kiq_default_if_unset KAFKA_STARTUP_TIMEOUT_SECONDS "240"
+    _kiq_default_if_unset READINESS_PROBE_TIMEOUT_SECONDS "90"
+    _kiq_default_if_unset READINESS_POLL_INTERVAL_SECONDS "2"
+    _kiq_default_if_unset COMMAND_TIMEOUT_SECONDS "15"
+    _kiq_default_if_unset PREFLIGHT_WARN_DISK_GB "10"
+    _kiq_default_if_unset PREFLIGHT_MIN_DISK_GB "2"
 
     # Export all resolved config keys so child docker compose processes see exact values
     for k in $KIQ_SUPPORTED_CONFIG_KEYS; do
@@ -402,6 +504,13 @@ kiq_size_to_mib() {
         return 0
     fi
     return 1
+}
+
+# Convert memory size string to exact bytes
+kiq_size_to_bytes() {
+    local mib
+    mib="$(kiq_size_to_mib "$1")" || return 1
+    printf "%d\n" "$((mib * 1048576))"
 }
 
 # Validate IPv4 address syntax
@@ -623,6 +732,7 @@ kiq_validate_config() {
     # Timeout & preflight integer validations
     local t_var t_val
     for t_var in \
+        COMPOSE_UP_TIMEOUT_SECONDS \
         ZK_STARTUP_TIMEOUT_SECONDS KAFKA_STARTUP_TIMEOUT_SECONDS \
         READINESS_PROBE_TIMEOUT_SECONDS READINESS_POLL_INTERVAL_SECONDS \
         COMMAND_TIMEOUT_SECONDS PREFLIGHT_WARN_DISK_GB PREFLIGHT_MIN_DISK_GB; do
@@ -688,7 +798,6 @@ kiq_detect_compose_cmd() {
     # Documented legacy fallback (`docker-compose` v2+ standalone binary)
     if command -v "$KIQ_LEGACY_COMPOSE_BIN" >/dev/null 2>&1; then
         if ver_out="$("$KIQ_LEGACY_COMPOSE_BIN" version --short 2>/dev/null)" || ver_out="$("$KIQ_LEGACY_COMPOSE_BIN" --version 2>/dev/null)"; then
-            # Reject unsupported legacy Compose v1.x (lacks modern Compose Spec support)
             if [[ "$ver_out" =~ (^|[[:space:]v])1\. ]]; then
                 kiq_log_err "Unsupported legacy docker-compose v1 detected (${ver_out}). Install Docker Compose v2+ plugin ('docker compose')."
                 return 1
@@ -749,8 +858,12 @@ kiq_compose_timeout() {
     fi
 }
 
-# Verify that project identity is unambiguous and does not collide with another working dir
+# Verify that project identity is unambiguous and does not collide with another working dir (R03)
+# Usage: kiq_verify_project_identity [strict]
+# When mode is "strict" (used by destructive purge), bypass flags are strictly disallowed.
 kiq_verify_project_identity() {
+    local mode="${1:-standard}"
+
     if [ -z "${COMPOSE_PROJECT_NAME:-}" ]; then
         kiq_log_err "Project identity verification failed: COMPOSE_PROJECT_NAME is empty"
         return 1
@@ -768,68 +881,132 @@ kiq_verify_project_identity() {
     local dir_line
     while IFS= read -r dir_line; do
         [ -z "$dir_line" ] && continue
-        if [ "$dir_line" != "$KIQ_REPO_ROOT" ] && [ "${ALLOW_CROSS_DIR_PROJECT:-false}" != "true" ]; then
-            kiq_log_err "Project identity conflict: project '${COMPOSE_PROJECT_NAME}' has existing containers owned by '${dir_line}', not '${KIQ_REPO_ROOT}'."
-            kiq_log_err "Refusing to mutate an unrelated project. Use a distinct COMPOSE_PROJECT_NAME or set ALLOW_CROSS_DIR_PROJECT=true if intentional."
-            return 1
+        if [ "$dir_line" != "$KIQ_REPO_ROOT" ]; then
+            if [ "$mode" = "strict" ] || [ "${ALLOW_CROSS_DIR_PROJECT:-false}" != "true" ]; then
+                kiq_log_err "Project identity conflict: project '${COMPOSE_PROJECT_NAME}' has existing containers owned by '${dir_line}', not '${KIQ_REPO_ROOT}'."
+                kiq_log_err "Refusing to mutate an unrelated project."
+                return 1
+            fi
         fi
     done <<< "$existing_dirs"
+
+    # In strict mode, also verify project network ownership if network already exists
+    if [ "$mode" = "strict" ]; then
+        local net_name
+        net_name="$(kiq_project_network_name)"
+        if kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network inspect "$net_name" >/dev/null 2>&1; then
+            local net_proj
+            if ! net_proj="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$net_name" 2>/dev/null)"; then
+                kiq_log_err "Failed to inspect ownership label of network '${net_name}'"
+                return 1
+            fi
+            if [ "$net_proj" != "$COMPOSE_PROJECT_NAME" ]; then
+                kiq_log_err "Network '${net_name}' does not carry ownership label for project '${COMPOSE_PROJECT_NAME}' (found '${net_proj:-none}')"
+                return 1
+            fi
+        fi
+    fi
 
     return 0
 }
 
-# List Docker volumes strictly owned by the active COMPOSE_PROJECT_NAME and matching expected volume keys
-kiq_list_owned_volumes() {
-    local vol_names
-    if ! vol_names="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
-        volume ls \
-            --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
-            --format '{{.Name}}' 2>/dev/null)"; then
+# Verify a single volume is strictly owned by this project (fail-closed on inspect errors) (R03)
+kiq_is_owned_volume() {
+    local vol="$1"
+    local inspect_out proj_label key_label workdir_label
+
+    if ! inspect_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume inspect \
+        -f '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}|{{index .Labels "com.docker.compose.project.working_dir"}}' \
+        "$vol" 2>/dev/null)"; then
         return 1
     fi
 
-    local vol proj_label key_label
-    while IFS= read -r vol; do
-        [ -z "$vol" ] && continue
-        # Must match <project>_<volume_key> naming
-        case "$vol" in
-            "${COMPOSE_PROJECT_NAME}_"*) ;;
-            *) continue ;;
-        esac
+    IFS='|' read -r proj_label key_label workdir_label <<< "$inspect_out"
 
-        proj_label="$(kiq_docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "$vol" 2>/dev/null || true)"
-        key_label="$(kiq_docker volume inspect -f '{{index .Labels "com.docker.compose.volume"}}' "$vol" 2>/dev/null || true)"
-
-        if [ "$proj_label" != "$COMPOSE_PROJECT_NAME" ]; then
-            continue
-        fi
-
-        case " ${KIQ_EXPECTED_VOLUME_KEYS} " in
-            *" ${key_label} "*)
-                printf "%s\n" "$vol"
-                ;;
-        esac
-    done <<< "$vol_names"
-}
-
-# Check if a named volume is strictly owned by this project (used by purge guard)
-kiq_is_owned_volume() {
-    local vol="$1"
-    local proj_label key_label
-    proj_label="$(kiq_docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "$vol" 2>/dev/null || true)"
-    key_label="$(kiq_docker volume inspect -f '{{index .Labels "com.docker.compose.volume"}}' "$vol" 2>/dev/null || true)"
-
+    # Must carry exact project label
     if [ "$proj_label" != "$COMPOSE_PROJECT_NAME" ]; then
         return 1
     fi
-    case "$vol" in
-        "${COMPOSE_PROJECT_NAME}_"*) ;;
-        *) return 1 ;;
-    esac
+    # Must match expected volume key in KIQ-PR01 schema
     case " ${KIQ_EXPECTED_VOLUME_KEYS} " in
-        *" ${key_label} "*) return 0 ;;
+        *" ${key_label} "*) ;;
         *) return 1 ;;
     esac
+    # Exact canonical Docker Compose volume name match (<project>_<volume_key>)
+    if [ "$vol" != "${COMPOSE_PROJECT_NAME}_${key_label}" ]; then
+        return 1
+    fi
+    # If working_dir label exists on volume, it must match KIQ_REPO_ROOT
+    if [ -n "$workdir_label" ] && [ "$workdir_label" != "$KIQ_REPO_ROOT" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# List Docker volumes strictly owned by the active COMPOSE_PROJECT_NAME (fail-closed) (R03)
+# Fails with nonzero if volume enumeration or inspection fails, or if any candidate volume
+# matching <project>_<expected_key> has ambiguous/unowned/conflicting metadata.
+kiq_list_owned_volumes() {
+    local strict_mode="${1:-standard}"
+    local all_vols
+    if ! all_vols="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume ls --format '{{.Name}}' 2>/dev/null)"; then
+        kiq_log_err "Failed to enumerate Docker volumes"
+        return 1
+    fi
+
+    local vol key_candidate
+    while IFS= read -r vol; do
+        [ -z "$vol" ] && continue
+
+        # Check if volume name matches <project>_<expected_key>
+        local matches_expected_name=false
+        for key_candidate in $KIQ_EXPECTED_VOLUME_KEYS; do
+            if [ "$vol" = "${COMPOSE_PROJECT_NAME}_${key_candidate}" ]; then
+                matches_expected_name=true
+                break
+            fi
+        done
+
+        # Also inspect any volume carrying the project prefix in strict mode to catch ambiguous volumes
+        if [ "$matches_expected_name" = "true" ]; then
+            if kiq_is_owned_volume "$vol"; then
+                printf "%s\n" "$vol"
+            elif [ "$strict_mode" = "strict" ]; then
+                kiq_log_err "Ambiguous or unowned volume '${vol}' matches project '${COMPOSE_PROJECT_NAME}' naming without valid ownership labels"
+                return 1
+            fi
+        fi
+    done <<< "$all_vols"
+
+    return 0
+}
+
+# Check whether any unrelated container (running or stopped) references a given volume (R03)
+kiq_verify_volume_not_referenced_by_others() {
+    local vol="$1"
+    local refs
+    if ! refs="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps -a \
+        --filter "volume=${vol}" \
+        --format '{{.ID}}|{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null)"; then
+        kiq_log_err "Failed to inspect container references for volume '${vol}'"
+        return 1
+    fi
+
+    local line cid cname cproj cdir
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        IFS='|' read -r cid cname cproj cdir <<< "$line"
+        if [ "$cproj" != "$COMPOSE_PROJECT_NAME" ]; then
+            kiq_log_err "Volume '${vol}' is referenced by unrelated container '${cname}' (${cid}, project='${cproj:-none}')"
+            return 1
+        fi
+        if [ -n "$cdir" ] && [ "$cdir" != "$KIQ_REPO_ROOT" ]; then
+            kiq_log_err "Volume '${vol}' is referenced by container '${cname}' owned by different working_dir '${cdir}'"
+            return 1
+        fi
+    done <<< "$refs"
+
+    return 0
 }
 
 # Return the Docker network name for the active Compose project

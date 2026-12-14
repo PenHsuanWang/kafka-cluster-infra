@@ -5,16 +5,17 @@
 # Operations:
 #   stop   (default) - Stop project containers; preserve containers & data volumes
 #   down             - Remove project containers & network; preserve data volumes
-#   purge            - Explicit destructive removal of project-owned volumes ONLY
-#                      Requires --confirm-project <exact COMPOSE_PROJECT_NAME>
+#   purge            - Explicit destructive removal of verified project-owned volumes
+#                      ONLY. Requires --confirm-project <exact COMPOSE_PROJECT_NAME>
 #                      (or CONFIRM_PROJECT=<exact COMPOSE_PROJECT_NAME>).
 #
-# Safety guarantees:
+# Safety guarantees (R03):
 #   - Non-interactive (automation-friendly; never prompts on stdin)
 #   - stop and down NEVER pass -v / --volumes
-#   - purge verifies project identity AND volume ownership labels before removing
-#     any volume; never deletes external/shared or unrelated project volumes;
-#     never executes docker system prune or docker volume prune.
+#   - purge fails closed on Compose config failure, volume enumeration/inspect
+#     failure, external/shared/ambiguous volumes, cross-dir project mismatch
+#     (no bypass allowed), or unrelated container references BEFORE any mutation
+#   - Partial volume removal failures are reported explicitly with remaining targets
 # ==============================================================================
 
 set -euo pipefail
@@ -70,25 +71,29 @@ done
 kiq_load_runtime_config
 kiq_validate_config
 kiq_detect_compose_cmd
-kiq_verify_project_identity
 
 case "$ACTION" in
     stop)
+        kiq_verify_project_identity standard
         kiq_log_info "=== Stopping Kafka Cluster (project: ${COMPOSE_PROJECT_NAME}) ==="
-        running_ids="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps \
+        if ! running_ids="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps \
             --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
-            --format '{{.ID}}' 2>/dev/null || true)"
+            --format '{{.ID}}' 2>&1)"; then
+            kiq_log_err "Failed to query running containers for project '${COMPOSE_PROJECT_NAME}': ${running_ids}"
+            exit 1
+        fi
         if [ -z "$running_ids" ]; then
             kiq_log_ok "No running containers for project '${COMPOSE_PROJECT_NAME}' (data volumes preserved)"
             exit 0
         fi
-        kiq_compose stop
+        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" stop
         kiq_log_ok "All services stopped for project '${COMPOSE_PROJECT_NAME}' (containers and data volumes preserved)"
         ;;
 
     down)
+        kiq_verify_project_identity standard
         kiq_log_info "=== Removing Containers & Network (project: ${COMPOSE_PROJECT_NAME}, volumes PRESERVED) ==="
-        kiq_compose down --remove-orphans
+        kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down --remove-orphans
         kiq_log_ok "Project containers and network removed; persistent data volumes preserved"
         ;;
 
@@ -105,53 +110,119 @@ case "$ACTION" in
             exit 1
         fi
 
-        # Inspect configured volumes to ensure none are external/shared
+        # 1. Strict project identity verification (disallows ALLOW_CROSS_DIR_PROJECT bypass)
+        kiq_verify_project_identity strict
+
+        # 2. Fail-closed effective Compose config & external-volume check (MUST succeed before mutation)
         cfg_json=""
-        if cfg_json="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --format json 2>/dev/null)"; then
-            ext_vols="$(python3 - "$cfg_json" <<'PYEOF'
-import json, sys
-data = json.loads(sys.argv[1])
-vols = data.get("volumes") or {}
-for name, spec in vols.items():
-    if isinstance(spec, dict) and spec.get("external"):
-        print(name)
-PYEOF
-            )"
-            if [ -n "$ext_vols" ]; then
-                kiq_log_err "Purge rejected: external/shared volume(s) detected in configuration: ${ext_vols}"
-                exit 1
-            fi
+        if ! cfg_json="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --format json 2>&1)"; then
+            kiq_log_err "Purge aborted (fail-closed): unable to render effective Compose configuration: $(printf "%s" "$cfg_json" | head -n 1)"
+            exit 1
         fi
 
-        # Enumerate strictly owned volumes for this exact project
-        owned_vols="$(kiq_list_owned_volumes)"
+        if ! ext_check_err="$(python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception as exc:
+    print(f"invalid JSON from compose config: {exc}")
+    sys.exit(1)
+if not isinstance(data, dict):
+    print("compose config root is not a JSON object")
+    sys.exit(1)
+expected_keys = set(sys.argv[2].split())
+vols = data.get("volumes")
+if not isinstance(vols, dict) or not vols:
+    print("compose config contains no verifiable volumes section")
+    sys.exit(1)
+for name, spec in vols.items():
+    if name not in expected_keys:
+        print(f"unexpected volume key in compose config: {name}")
+        sys.exit(1)
+    if isinstance(spec, dict) and spec.get("external"):
+        print(f"external/shared volume detected in compose config: {name}")
+        sys.exit(1)
+    if isinstance(spec, dict) and spec.get("name"):
+        # Explicit custom global volume name may point to shared external volume
+        actual_name = spec["name"]
+        expected_full = f"{sys.argv[3]}_{name}"
+        if actual_name != expected_full:
+            print(f"non-canonical volume name for {name}: {actual_name} (expected {expected_full})")
+            sys.exit(1)
+' "$cfg_json" "$KIQ_EXPECTED_VOLUME_KEYS" "$COMPOSE_PROJECT_NAME" 2>&1)"; then
+            kiq_log_err "Purge aborted (fail-closed): ${ext_check_err}"
+            exit 1
+        fi
+
+        # 3. Fail-closed strict enumeration & ownership verification of all target volumes
+        owned_vols=""
+        if ! owned_vols="$(kiq_list_owned_volumes strict)"; then
+            kiq_log_err "Purge aborted (fail-closed): target volume ownership verification failed"
+            exit 1
+        fi
+
+        # 4. Pre-flight check ALL target volumes before mutating ANY container or volume
+        if [ -n "$owned_vols" ]; then
+            while IFS= read -r v; do
+                [ -z "$v" ] && continue
+                if ! kiq_is_owned_volume "$v"; then
+                    kiq_log_err "Purge aborted (fail-closed): volume '${v}' failed ownership verification"
+                    exit 1
+                fi
+                if ! kiq_verify_volume_not_referenced_by_others "$v"; then
+                    kiq_log_err "Purge aborted (fail-closed): volume '${v}' is referenced by unrelated container(s)"
+                    exit 1
+                fi
+            done <<< "$owned_vols"
+        fi
+
         printf "Target project: %s\n" "$COMPOSE_PROJECT_NAME"
         printf "Repo root:      %s\n" "$KIQ_REPO_ROOT"
         if [ -z "$owned_vols" ]; then
             printf "Owned volumes:  (none found)\n"
         else
-            printf "Owned volumes to remove:\n"
+            printf "Verified owned volumes to remove:\n"
             while IFS= read -r v; do
                 [ -z "$v" ] && continue
                 printf "  - %s\n" "$v"
             done <<< "$owned_vols"
         fi
 
-        # First remove project containers and network WITHOUT -v (so Compose never touches external volumes)
-        kiq_compose down --remove-orphans
+        # 5. Remove project containers and network WITHOUT -v (bounded)
+        if ! kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" down --remove-orphans; then
+            kiq_log_err "Purge aborted: failed to bring down project containers/network before volume deletion"
+            exit 1
+        fi
 
-        # Remove ONLY explicitly verified owned volumes one by one
+        # 6. Remove ONLY explicitly verified owned volumes one by one; report partial failures explicitly
+        removed_vols=""
+        failed_vols=""
         removed_count=0
+        failed_count=0
+
         if [ -n "$owned_vols" ]; then
             while IFS= read -r v; do
                 [ -z "$v" ] && continue
                 if ! kiq_is_owned_volume "$v"; then
-                    kiq_log_err "Refusing to remove unverified/external volume '${v}'"
-                    exit 1
+                    kiq_log_err "Refusing to remove volume '${v}': ownership check failed during execution"
+                    failed_vols="${failed_vols} ${v}"
+                    failed_count=$((failed_count + 1))
+                    continue
                 fi
-                kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume rm "$v" >/dev/null
-                removed_count=$((removed_count + 1))
+                if rm_err="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume rm "$v" 2>&1)"; then
+                    removed_vols="${removed_vols} ${v}"
+                    removed_count=$((removed_count + 1))
+                else
+                    kiq_log_err "Failed to remove owned volume '${v}': ${rm_err}"
+                    failed_vols="${failed_vols} ${v}"
+                    failed_count=$((failed_count + 1))
+                fi
             done <<< "$owned_vols"
+        fi
+
+        if [ "$failed_count" -gt 0 ]; then
+            kiq_log_err "PARTIAL PURGE FAILURE for project '${COMPOSE_PROJECT_NAME}': removed=${removed_count} (${removed_vols:- none}), failed=${failed_count} (${failed_vols})"
+            exit 1
         fi
 
         kiq_log_ok "Purge complete for project '${COMPOSE_PROJECT_NAME}' (${removed_count} owned volume(s) removed; unrelated resources untouched)"

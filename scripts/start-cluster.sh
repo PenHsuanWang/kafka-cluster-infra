@@ -141,9 +141,17 @@ wait_for_zookeeper_ensemble() {
         fi
 
         if [ "$(date +%s)" -ge "$deadline" ]; then
-            return 1
+            return 124
         fi
-        sleep "$interval_sec"
+        local rem_sleep=$((deadline - $(date +%s)))
+        if [ "$rem_sleep" -le 0 ]; then
+            return 124
+        fi
+        local sleep_for="$interval_sec"
+        if [ "$rem_sleep" -lt "$sleep_for" ]; then
+            sleep_for="$rem_sleep"
+        fi
+        sleep "$sleep_for"
     done
 }
 
@@ -163,7 +171,7 @@ wait_for_kafka_brokers() {
             port=$((19091 + i))
             local rem=$((deadline - $(date +%s)))
             if [ "$rem" -le 0 ]; then
-                return 1
+                return 124
             fi
             local cmd_t="$COMMAND_TIMEOUT_SECONDS"
             if [ "$rem" -lt "$cmd_t" ]; then
@@ -193,9 +201,17 @@ wait_for_kafka_brokers() {
         fi
 
         if [ "$(date +%s)" -ge "$deadline" ]; then
-            return 1
+            return 124
         fi
-        sleep "$interval_sec"
+        local rem_sleep=$((deadline - $(date +%s)))
+        if [ "$rem_sleep" -le 0 ]; then
+            return 124
+        fi
+        local sleep_for="$interval_sec"
+        if [ "$rem_sleep" -lt "$sleep_for" ]; then
+            sleep_for="$rem_sleep"
+        fi
+        sleep "$sleep_for"
     done
 }
 
@@ -228,28 +244,44 @@ kiq_log_info "[Stage 4/11] Executing resource and storage preflight..."
 "${SCRIPT_DIR}/preflight.sh" || fail_stage "$CURRENT_STAGE" "Preflight checks reported FATAL condition(s)"
 kiq_log_ok "Preflight checks passed"
 
-# Stage 5: Start required ZooKeeper services (idempotent; no forced pull or recreate)
+# Stage 5: Start required ZooKeeper services (idempotent & bounded; no forced pull or recreate)
 CURRENT_STAGE="5.start_zookeeper"
-kiq_log_info "[Stage 5/11] Starting ZooKeeper ensemble (zookeeper-1..3)..."
-kiq_compose up -d zookeeper-1 zookeeper-2 zookeeper-3 || fail_stage "$CURRENT_STAGE" "Failed to start ZooKeeper services"
+kiq_log_info "[Stage 5/11] Starting ZooKeeper ensemble (zookeeper-1..3, timeout=${COMPOSE_UP_TIMEOUT_SECONDS}s)..."
+up_rc=0
+kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d zookeeper-1 zookeeper-2 zookeeper-3 || up_rc=$?
+if [ "$up_rc" -eq 124 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: 'docker compose up -d zookeeper-1..3' exceeded ${COMPOSE_UP_TIMEOUT_SECONDS}s" 124
+elif [ "$up_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "Failed to start ZooKeeper services (exit=${up_rc})"
+fi
 kiq_log_ok "ZooKeeper services started/reconciled"
 
 # Stage 6: Verify ZooKeeper ensemble readiness
 CURRENT_STAGE="6.verify_zookeeper"
 kiq_log_info "[Stage 6/11] Waiting for ZooKeeper ensemble quorum (timeout=${ZK_STARTUP_TIMEOUT_SECONDS}s)..."
-if ! wait_for_zookeeper_ensemble "$ZK_STARTUP_TIMEOUT_SECONDS" "$READINESS_POLL_INTERVAL_SECONDS"; then
-    fail_stage "$CURRENT_STAGE" "ZooKeeper ensemble did not reach 3/3 ready (1 leader + 2 followers) within ${ZK_STARTUP_TIMEOUT_SECONDS}s"
+zk_rc=0
+wait_for_zookeeper_ensemble "$ZK_STARTUP_TIMEOUT_SECONDS" "$READINESS_POLL_INTERVAL_SECONDS" || zk_rc=$?
+if [ "$zk_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: ZooKeeper ensemble did not reach 3/3 ready (1 leader + 2 followers) within ${ZK_STARTUP_TIMEOUT_SECONDS}s" "$zk_rc"
 fi
 kiq_log_ok "ZooKeeper ensemble ready (1 leader + 2 followers)"
 
-# Stage 7: Start required Kafka brokers (and optional auxiliary services)
+# Stage 7: Start required Kafka brokers (bounded; plus optional auxiliary services)
 CURRENT_STAGE="7.start_kafka"
-kiq_log_info "[Stage 7/11] Starting Kafka brokers (kafka-1..3)..."
-kiq_compose up -d kafka-1 kafka-2 kafka-3 || fail_stage "$CURRENT_STAGE" "Failed to start Kafka brokers"
+kiq_log_info "[Stage 7/11] Starting Kafka brokers (kafka-1..3, timeout=${COMPOSE_UP_TIMEOUT_SECONDS}s)..."
+up_rc=0
+kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d kafka-1 kafka-2 kafka-3 || up_rc=$?
+if [ "$up_rc" -eq 124 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: 'docker compose up -d kafka-1..3' exceeded ${COMPOSE_UP_TIMEOUT_SECONDS}s" 124
+elif [ "$up_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "Failed to start Kafka brokers (exit=${up_rc})"
+fi
 if [ "$CORE_ONLY" = "false" ]; then
     kiq_log_info "  Starting auxiliary services (kafka-ui, jmx-exporter)..."
-    if ! kiq_compose up -d kafka-ui jmx-exporter; then
-        kiq_log_warn "Auxiliary services encountered a startup error; continuing core Kafka qualification."
+    aux_rc=0
+    kiq_compose_timeout "$COMPOSE_UP_TIMEOUT_SECONDS" up -d kafka-ui jmx-exporter || aux_rc=$?
+    if [ "$aux_rc" -ne 0 ]; then
+        kiq_log_warn "Auxiliary services encountered a startup error (exit=${aux_rc}); continuing core Kafka qualification."
     fi
 fi
 kiq_log_ok "Kafka broker services started/reconciled"
@@ -257,21 +289,44 @@ kiq_log_ok "Kafka broker services started/reconciled"
 # Stage 8: Verify broker registration and Kafka cluster metadata
 CURRENT_STAGE="8.verify_kafka_brokers"
 kiq_log_info "[Stage 8/11] Waiting for all 3 Kafka brokers to register (timeout=${KAFKA_STARTUP_TIMEOUT_SECONDS}s)..."
-if ! wait_for_kafka_brokers "$KAFKA_STARTUP_TIMEOUT_SECONDS" "$READINESS_POLL_INTERVAL_SECONDS"; then
-    fail_stage "$CURRENT_STAGE" "All 3 Kafka brokers (IDs 1, 2, 3) did not become ready within ${KAFKA_STARTUP_TIMEOUT_SECONDS}s"
+k_rc=0
+wait_for_kafka_brokers "$KAFKA_STARTUP_TIMEOUT_SECONDS" "$READINESS_POLL_INTERVAL_SECONDS" || k_rc=$?
+if [ "$k_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: All 3 Kafka brokers (IDs 1, 2, 3) did not become ready within ${KAFKA_STARTUP_TIMEOUT_SECONDS}s" "$k_rc"
 fi
 kiq_log_ok "All 3 Kafka brokers registered and responding"
 
-# Stage 9: Verify full infrastructure health
+# Stage 9: Verify full infrastructure health (bounded) and extract Cluster ID for probe binding (R05)
 CURRENT_STAGE="9.strict_health"
 kiq_log_info "[Stage 9/11] Running strict cluster health qualification..."
-"${SCRIPT_DIR}/health-check.sh" --quiet || fail_stage "$CURRENT_STAGE" "Strict cluster health qualification did not return HEALTHY"
-kiq_log_ok "Strict cluster health qualification passed (HEALTHY)"
+health_timeout=$((COMMAND_TIMEOUT_SECONDS * 6))
+health_json=""
+health_rc=0
+health_json="$(kiq_run_with_timeout "$health_timeout" "${SCRIPT_DIR}/health-check.sh" --json)" || health_rc=$?
+if [ "$health_rc" -eq 124 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: Strict cluster health qualification exceeded ${health_timeout}s" 124
+elif [ "$health_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "Strict cluster health qualification did not return HEALTHY (exit=${health_rc})"
+fi
+ESTABLISHED_CLUSTER_ID="$(python3 -c 'import json, sys; print((json.loads(sys.argv[1]).get("cluster_id") or "").strip())' "$health_json" 2>/dev/null || true)"
+if [ -z "$ESTABLISHED_CLUSTER_ID" ]; then
+    fail_stage "$CURRENT_STAGE" "Strict health succeeded but failed to extract Cluster ID for readiness probe binding"
+fi
+kiq_log_ok "Strict cluster health qualification passed (HEALTHY, cluster_id=${ESTABLISHED_CLUSTER_ID})"
 
-# Stage 10: Execute end-to-end readiness probe
+# Stage 10: Execute end-to-end readiness probe bound to established Cluster ID (R04, R05)
 CURRENT_STAGE="10.readiness_probe"
 kiq_log_info "[Stage 10/11] Executing bounded end-to-end readiness probe (timeout=${READINESS_PROBE_TIMEOUT_SECONDS}s)..."
-"${SCRIPT_DIR}/readiness-probe.sh" --mode internal || fail_stage "$CURRENT_STAGE" "End-to-end readiness probe failed"
+probe_outer_timeout=$((READINESS_PROBE_TIMEOUT_SECONDS + COMMAND_TIMEOUT_SECONDS + 10))
+probe_rc=0
+kiq_run_with_timeout "$probe_outer_timeout" "${SCRIPT_DIR}/readiness-probe.sh" \
+    --mode internal \
+    --expected-cluster-id "$ESTABLISHED_CLUSTER_ID" || probe_rc=$?
+if [ "$probe_rc" -eq 124 ]; then
+    fail_stage "$CURRENT_STAGE" "TIMEOUT: End-to-end readiness probe exceeded outer bound (${probe_outer_timeout}s)" 124
+elif [ "$probe_rc" -ne 0 ]; then
+    fail_stage "$CURRENT_STAGE" "End-to-end readiness probe failed (exit=${probe_rc})"
+fi
 kiq_log_ok "End-to-end readiness probe passed"
 
 # Stage 11: Report final status and effective endpoints
