@@ -106,8 +106,9 @@ if [ "$MODE" = "internal" ] || [ "$MODE" = "docker-net" ] || [ "$MODE" = "host" 
     fi
 fi
 
-# Generate unique Run ID & strictly prefixed temporary topic name
-RUN_ID="${KIQ_PROBE_RUN_ID:-$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM}"
+# Generate collision-resistant unique Run ID & strictly prefixed temporary topic name (R11)
+_kiq_probe_rand="$(python3 -c 'import secrets; print(secrets.token_hex(4))' 2>/dev/null || printf "%04x%04x" "$RANDOM" "$RANDOM")"
+RUN_ID="${KIQ_PROBE_RUN_ID:-$(date -u +%Y%m%d%H%M%S)-$$-${_kiq_probe_rand}}"
 PROBE_TOPIC="${PROBE_TOPIC_PREFIX}${RUN_ID}"
 EXPECTED_PAYLOAD="kiq-pr01-probe:${RUN_ID}:ok"
 
@@ -143,10 +144,10 @@ else
     esac
 fi
 
-# Track deadline & probe status
+# Track deadline & probe status (R11: separate acknowledged ownership from uncertain creation)
 START_EPOCH="$(date +%s)"
 DEADLINE_EPOCH=$((START_EPOCH + READINESS_PROBE_TIMEOUT_SECONDS))
-TOPIC_CREATED=false
+TOPIC_OWNED_ACKNOWLEDGED=false
 TOPIC_CREATE_UNCERTAIN=false
 CLEANUP_STATUS="not_needed"
 CLUSTER_ID=""
@@ -250,9 +251,22 @@ establish_expected_cluster_id() {
     return 0
 }
 
-# Safe cleanup of ONLY this run's exact temporary topic + verified absence via --list (R05)
+# Safe cleanup of ONLY an acknowledged probe-owned temporary topic + verified absence (R05, R11)
+# NEVER automatically deletes a topic whose creation was not acknowledged by the broker.
 cleanup_probe_topic() {
-    if [ "$TOPIC_CREATED" != "true" ] && [ "$TOPIC_CREATE_UNCERTAIN" != "true" ]; then
+    if [ "$TOPIC_OWNED_ACKNOWLEDGED" != "true" ]; then
+        if [ "$TOPIC_CREATE_UNCERTAIN" = "true" ]; then
+            # Read-only inspection to report outcome accurately without deleting unverified ownership
+            local obs_list=""
+            if ! obs_list="$(run_kafka_tool "$COMMAND_TIMEOUT_SECONDS" kafka-topics --bootstrap-server "$BOOTSTRAP_SERVERS" --list 2>&1)"; then
+                CLEANUP_STATUS="uncertain_outcome_list_failed:${PROBE_TOPIC}"
+            elif printf "%s\n" "$obs_list" | awk -v t="$PROBE_TOPIC" '$0 == t {found=1; exit} END {exit found ? 0 : 1}'; then
+                CLEANUP_STATUS="uncertain_ownership_retained_for_manual_inspection:${PROBE_TOPIC}"
+            else
+                CLEANUP_STATUS="confirmed_not_created"
+            fi
+            return 0
+        fi
         CLEANUP_STATUS="not_needed"
         return 0
     fi
@@ -268,20 +282,7 @@ cleanup_probe_topic() {
     local cleanup_allowance="${KIQ_PROBE_CLEANUP_TIMEOUT_SECONDS:-15}"
     local cleanup_deadline=$(($(date +%s) + cleanup_allowance))
 
-    # For uncertain creation outcomes, verify first whether PROBE_TOPIC actually exists
-    if [ "$TOPIC_CREATED" != "true" ] && [ "$TOPIC_CREATE_UNCERTAIN" = "true" ]; then
-        local pre_list=""
-        if ! pre_list="$(run_kafka_tool "$COMMAND_TIMEOUT_SECONDS" kafka-topics --bootstrap-server "$BOOTSTRAP_SERVERS" --list 2>&1)"; then
-            CLEANUP_STATUS="unknown_residual_list_failed:${PROBE_TOPIC}"
-            return 1
-        fi
-        if ! printf "%s\n" "$pre_list" | awk -v t="$PROBE_TOPIC" '$0 == t {found=1; exit} END {exit found ? 0 : 1}'; then
-            CLEANUP_STATUS="not_created"
-            return 0
-        fi
-    fi
-
-    # Issue deletion strictly for exact PROBE_TOPIC
+    # Issue deletion strictly for exact acknowledged PROBE_TOPIC
     local del_out=""
     if ! del_out="$(run_kafka_tool "$COMMAND_TIMEOUT_SECONDS" kafka-topics \
         --bootstrap-server "$BOOTSTRAP_SERVERS" \
@@ -290,7 +291,7 @@ cleanup_probe_topic() {
         return 1
     fi
 
-    # Verify deletion actually completed via kafka-topics --list (bounded cleanup allowance)
+    # Verify deletion actually completed via authoritative kafka-topics --list (bounded allowance)
     while true; do
         local list_out=""
         local rem=$((cleanup_deadline - $(date +%s)))
@@ -303,6 +304,10 @@ cleanup_probe_topic() {
 
         if ! list_out="$(run_kafka_tool "$step_t" kafka-topics --bootstrap-server "$BOOTSTRAP_SERVERS" --list 2>&1)"; then
             CLEANUP_STATUS="cleanup_verify_list_failed:${PROBE_TOPIC}"
+            return 1
+        fi
+        if printf "%s\n" "$list_out" | grep -Eq '\b(ERROR|Exception|Error while executing|Timed out waiting)\b'; then
+            CLEANUP_STATUS="cleanup_verify_list_error:${PROBE_TOPIC}"
             return 1
         fi
 
@@ -452,6 +457,22 @@ if [ "$CLUSTER_ID" != "$EXPECTED_CLUSTER_ID" ]; then
 fi
 
 # ------------------------------------------------------------------------------
+# Step 2.5: Verify proposed probe topic does NOT already exist before creation (R11)
+# ------------------------------------------------------------------------------
+log_step "2.5. Checking that proposed topic '${PROBE_TOPIC}' does not already exist..."
+t="$(bounded_cmd_timeout)" || fail_probe "pre_create_list" "Probe deadline exceeded before pre-create topic check"
+pre_topics_out=""
+if ! pre_topics_out="$(run_kafka_tool "$t" kafka-topics --bootstrap-server "$BOOTSTRAP_SERVERS" --list 2>&1)"; then
+    fail_probe "pre_create_list" "Failed to list existing topics before probe topic creation: $(printf "%s" "$pre_topics_out" | head -n 1)"
+fi
+if printf "%s\n" "$pre_topics_out" | grep -Eq '\b(ERROR|Exception|Error while executing|Timed out waiting)\b'; then
+    fail_probe "pre_create_list" "Pre-create topic listing returned error output: $(printf "%s" "$pre_topics_out" | head -n 1)"
+fi
+if printf "%s\n" "$pre_topics_out" | awk -v t="$PROBE_TOPIC" '$0 == t {found=1; exit} END {exit found ? 0 : 1}'; then
+    fail_probe "topic_collision" "Proposed probe topic '${PROBE_TOPIC}' already exists; refusing to adopt or mutate pre-existing topic"
+fi
+
+# ------------------------------------------------------------------------------
 # Step 3: Create uniquely identified temporary topic (RF=3, min.insync.replicas=2)
 # ------------------------------------------------------------------------------
 log_step "3. Creating temporary probe topic '${PROBE_TOPIC}' (partitions=3, RF=3, min.insync.replicas=2)..."
@@ -468,13 +489,13 @@ create_out="$(run_kafka_tool "$t" kafka-topics \
     --config retention.ms=300000 2>&1)" || create_rc=$?
 
 if [ "$create_rc" -eq 124 ]; then
-    # Creation outcome is uncertain (broker may have created topic before client timed out)
+    # Creation outcome is uncertain: NEVER automatically delete unacknowledged topic (R11)
     TOPIC_CREATE_UNCERTAIN=true
-    fail_probe "topic_create_timeout" "Timed out creating probe topic '${PROBE_TOPIC}'"
+    fail_probe "topic_create_timeout" "Timed out creating probe topic '${PROBE_TOPIC}' (ownership unacknowledged; will not auto-delete)"
 elif [ "$create_rc" -ne 0 ]; then
     fail_probe "topic_create" "Failed to create probe topic '${PROBE_TOPIC}' (rc=${create_rc}): $(printf "%s" "$create_out" | head -n 1)"
 fi
-TOPIC_CREATED=true
+TOPIC_OWNED_ACKNOWLEDGED=true
 
 # ------------------------------------------------------------------------------
 # Step 4: Verify topic ownership, partitions=3, RF=3, min.isr=2, full ISR {1,2,3}
