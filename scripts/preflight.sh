@@ -251,7 +251,8 @@ fi
 
 record_check "docker_daemon" "PASS" "Connected (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, endpoint=${DOCKER_ENDPOINT}, os=${D_OS}, arch=${D_ARCH}, cpus=${D_NCPU}, driver=${D_DRIVER})"
 if [ "$DAEMON_TOPOLOGY" = "unknown" ]; then
-    record_check "daemon_identity" "UNKNOWN" "Effective Docker daemon endpoint could not be authoritatively resolved (context=${ACTIVE_CONTEXT}); disabling client-side filesystem and socket assumptions" "false"
+    # Mandatory precondition (F02): unresolved daemon identity must fail closed even if storage succeeds
+    record_check "daemon_identity" "UNKNOWN" "Mandatory precondition blocked: effective Docker daemon identity/endpoint could not be authoritatively resolved (context=${ACTIVE_CONTEXT}); refusing startup and disabling client-side assumptions" "true"
 fi
 
 # 3. Compose CLI availability
