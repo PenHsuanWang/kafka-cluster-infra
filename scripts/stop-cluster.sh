@@ -26,6 +26,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ACTION="stop"
 CONFIRM_ARG="${CONFIRM_PROJECT:-}"
+CONFIRM_VOLUME_ONLY="${CONFIRM_VOLUME_ONLY:-false}"
+RUN_MANIFEST_ARG="${KIQ_RUN_MANIFEST_FILE:-}"
+RUN_ID_ARG="${KIQ_RUN_ID:-}"
 
 if [ "$#" -gt 0 ]; then
     case "$1" in
@@ -55,9 +58,23 @@ while [ "$#" -gt 0 ]; do
             CONFIRM_ARG="$2"
             shift 2
             ;;
+        --confirm-volume-only)
+            CONFIRM_VOLUME_ONLY="true"
+            shift
+            ;;
+        --run-manifest)
+            [ "$#" -ge 2 ] || { kiq_log_err "--run-manifest requires a file path"; exit 2; }
+            RUN_MANIFEST_ARG="$2"
+            shift 2
+            ;;
+        --run-id)
+            [ "$#" -ge 2 ] || { kiq_log_err "--run-id requires a run ID"; exit 2; }
+            RUN_ID_ARG="$2"
+            shift 2
+            ;;
         -h|--help)
             cat <<'EOF'
-Usage: scripts/stop-cluster.sh [stop|down|purge] [--confirm-project <project>]
+Usage: scripts/stop-cluster.sh [stop|down|purge] [--confirm-project <project>] [--confirm-volume-only]
 EOF
             exit 0
             ;;
@@ -110,8 +127,19 @@ case "$ACTION" in
             exit 1
         fi
 
-        # 1. Strict project identity verification (disallows ALLOW_CROSS_DIR_PROJECT bypass)
+        # 1. Strict project identity verification (disallows ALLOW_CROSS_DIR_PROJECT bypass,
+        # rejects missing working_dir container labels, and distinguishes absent network from failed inspect)
         kiq_verify_project_identity strict
+
+        # If a run manifest or run ID was supplied (integration-test cleanup), validate it strictly (R12)
+        MANIFEST_VERIFIED=false
+        if [ -n "$RUN_MANIFEST_ARG" ] || [ -n "$RUN_ID_ARG" ]; then
+            if ! kiq_verify_run_manifest "$RUN_MANIFEST_ARG" "$RUN_ID_ARG"; then
+                kiq_log_err "Purge aborted (fail-closed): current-run ownership manifest verification failed"
+                exit 1
+            fi
+            MANIFEST_VERIFIED=true
+        fi
 
         # 2. Fail-closed effective Compose config & external-volume check (MUST succeed before mutation)
         cfg_json=""
@@ -162,9 +190,17 @@ for name, spec in vols.items():
         fi
 
         # 4. Pre-flight check ALL target volumes before mutating ANY container or volume
+        # Also verify positive checkout-bound ownership evidence when containers are already absent (R12):
+        #   - Verified containers with working_dir == KIQ_REPO_ROOT, OR
+        #   - Valid current-run ownership manifest, OR
+        #   - Every volume carries working_dir == KIQ_REPO_ROOT, OR
+        #   - Explicit operator --confirm-volume-only (still rejects conflicting working_dir labels!)
+        ALL_VOLS_HAVE_WORKDIR=true
+        VOL_TARGET_COUNT=0
         if [ -n "$owned_vols" ]; then
             while IFS= read -r v; do
                 [ -z "$v" ] && continue
+                VOL_TARGET_COUNT=$((VOL_TARGET_COUNT + 1))
                 if ! kiq_is_owned_volume "$v"; then
                     kiq_log_err "Purge aborted (fail-closed): volume '${v}' failed ownership verification"
                     exit 1
@@ -173,7 +209,19 @@ for name, spec in vols.items():
                     kiq_log_err "Purge aborted (fail-closed): volume '${v}' is referenced by unrelated container(s)"
                     exit 1
                 fi
+                vol_wd="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume inspect -f '{{index .Labels "com.docker.compose.project.working_dir"}}' "$v" 2>/dev/null || true)"
+                if [ "$vol_wd" != "$KIQ_REPO_ROOT" ]; then
+                    ALL_VOLS_HAVE_WORKDIR=false
+                fi
             done <<< "$owned_vols"
+        fi
+
+        if [ "$VOL_TARGET_COUNT" -gt 0 ] && [ "${KIQ_VERIFIED_PROJECT_CONTAINERS:-0}" -eq 0 ] && \
+           [ "$MANIFEST_VERIFIED" != "true" ] && [ "$ALL_VOLS_HAVE_WORKDIR" != "true" ] && \
+           [ "$CONFIRM_VOLUME_ONLY" != "true" ]; then
+            kiq_log_err "Purge aborted (fail-closed): volume-only project '${COMPOSE_PROJECT_NAME}' has ${VOL_TARGET_COUNT} volume(s) but zero containers and no checkout-bound working_dir/manifest evidence."
+            kiq_log_err "If you have verified these volumes belong to this checkout (not another checkout with the same project name), re-run with --confirm-volume-only (or CONFIRM_VOLUME_ONLY=true)."
+            exit 1
         fi
 
         printf "Target project: %s\n" "$COMPOSE_PROJECT_NAME"
