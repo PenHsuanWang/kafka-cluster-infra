@@ -38,6 +38,7 @@ fi
 
 # 2. Bash syntax check on all repository shell scripts
 SHELL_SCRIPTS=(
+    config/kraft/guarded-entrypoint.sh
     scripts/lib/runtime.sh
     scripts/lib/kraft-storage.sh
     scripts/compose.sh
@@ -54,6 +55,7 @@ SHELL_SCRIPTS=(
     tests/unit/run_review_fix_tests.sh
     tests/unit/run_review_fix02_tests.sh
     tests/unit/run_kraft_unit_tests.sh
+    tests/unit/run_kraft_review_fix_tests.sh
     tests/integration/run_integration_tests.sh
     tests/integration/run_kraft_integration_tests.sh
 )

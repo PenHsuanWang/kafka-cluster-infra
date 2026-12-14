@@ -349,11 +349,32 @@ class KraftEffectiveConfigTests(unittest.TestCase):
         mounted_sources: set[str] = set()
         for svc_name in (*EXPECTED_CONTROLLERS, *EXPECTED_BROKERS):
             mounts = services[svc_name].get("volumes") or []
-            self.assertEqual(len(mounts), 1)
-            src = mounts[0]["source"]
+            named_mounts = [m for m in mounts if m.get("type") == "volume"]
+            bind_mounts = [m for m in mounts if m.get("type") == "bind"]
+            self.assertEqual(len(named_mounts), 1, svc_name)
+            src = named_mounts[0]["source"]
             self.assertNotIn(src, mounted_sources)
             self.assertIn(src, EXPECTED_VOLUMES)
             mounted_sources.add(src)
+            # Verify guarded entrypoint script is mounted read-only on all 6 KRaft nodes (R01)
+            self.assertTrue(
+                any(
+                    m.get("target") == "/usr/local/bin/kiq-kraft-entrypoint.sh"
+                    and m.get("read_only") is True
+                    for m in bind_mounts
+                ),
+                f"{svc_name} missing read-only guarded entrypoint mount",
+            )
+            self.assertEqual(
+                services[svc_name].get("entrypoint"),
+                ["/usr/local/bin/kiq-kraft-entrypoint.sh"],
+                svc_name,
+            )
+            self.assertEqual(
+                services[svc_name]["environment"].get("KIQ_KRAFT_ALLOW_INITIAL_FORMAT"),
+                "false",
+                svc_name,
+            )
 
     def test_kc14_optional_ui_kraft_compatible_no_zk(self) -> None:
         """KC14: Optional Kafka UI uses pinned kafbat/kafka-ui:v1.5.1 with no ZooKeeper config."""

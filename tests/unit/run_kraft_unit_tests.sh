@@ -669,7 +669,7 @@ grep -q "volume rm" "$KPG_LOG" && ku21_ok=false
 
 # Valid KRaft purge removes owned volumes AND persisted identity record
 mkdir -p "${KPG_STATE}/identities/daemon-kpg"
-echo '{"runtime_mode":"kraft"}' > "${KPG_STATE}/identities/daemon-kpg/kpg-proj.json"
+printf '{"runtime_mode":"kraft","docker_daemon_id":"daemon-kpg","project":"kpg-proj","repo_root":"%s"}\n' "$REPO_ROOT" > "${KPG_STATE}/identities/daemon-kpg/kpg-proj.json"
 : > "$KPG_LOG"
 MOCK_KPG_MODE=valid_kraft KIQ_DOCKER_BIN="${KPG_DIR}/docker" KIQ_STATE_DIR="$KPG_STATE" \
     KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="kpg-proj" \
