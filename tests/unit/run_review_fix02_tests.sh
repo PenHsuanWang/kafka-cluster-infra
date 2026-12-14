@@ -58,7 +58,14 @@ if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
 if [ "$1" = "version" ]; then echo "Docker Client=29 Server=29 Arch=arm64"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "desktop-linux"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
-if [ "$1" = "info" ]; then echo "linux|aarch64|8|17179869184|/var/lib/docker|overlay2|Docker Desktop"; exit 0; fi
+if [ "$1" = "info" ]; then
+    if [[ "$*" == *"{{.ID}}"* ]]; then
+        echo "${MOCK_R10_DAEMON_ID:-mock-daemon-r10}"
+        exit 0
+    fi
+    echo "linux|aarch64|8|17179869184|/var/lib/docker|overlay2|Docker Desktop"
+    exit 0
+fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 0; fi
 if [ "$1" = "stats" ]; then echo "0.5%|512MiB / 2GiB"; exit 0; fi
 
@@ -78,6 +85,16 @@ if [ "$1" = "run" ]; then
             printf "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 104857600 10485760 94371840 10%% /var/lib/kafka/data\n"
             exit 0 ;;
         *"kafka-broker-api-versions"*)
+            # F03: Simulate broken client pre-check (e.g. image unavailable before negative test)
+            if [ "${MOCK_R10_FAULT:-}" = "net04_precheck_err" ] && [[ "$*" == *"kafka-1:19092"* ]] && [ -f "${STATE_DIR}/topics_created" ] && [ -f "${STATE_DIR}/persist_done" ]; then
+                echo "Unable to find image '\''confluentinc/cp-kafka:7.5.0'\'' locally" >&2
+                exit 1
+            fi
+            # F03: Simulate Docker/image prerequisite error on NET04 negative probe
+            if [ "${MOCK_R10_FAULT:-}" = "net04_prereq_err" ] && [[ "$*" == *":19694"* ]]; then
+                echo "Unable to find image '\''confluentinc/cp-kafka:7.5.0'\'' locally" >&2
+                exit 1
+            fi
             # NET04 unreachable port check
             if [[ "$*" == *":19694"* ]]; then
                 echo "Connection to node -1 could not be established" >&2
@@ -411,7 +428,7 @@ rc="$(run_r10_scenario "happypath" "none")"
 out="$(cat "${R10_STATE}/happypath/output.log")"
 if [ "$rc" -eq 3 ] && \
    printf "%s" "$out" | grep -q "\[PASS\]    IT09 — Exact retention.ms drift detected and topic restoration verified" && \
-   printf "%s" "$out" | grep -q "\[PASS\]    NET04 — Structured JSON verified" && \
+   printf "%s" "$out" | grep -q "\[PASS\]    NET04 — Client context pre-verified; structured JSON verified" && \
    printf "%s" "$out" | grep -q "\[PASS\]    IT17" && \
    printf "%s" "$out" | grep -q "Verdict: QUALIFICATION_PENDING"; then
     pass_test "RF2_R15_1" "Full mocked qualification run verifies structured NET04 JSON, exact IT09 drift+restore, and exit 3 while NET03=BLOCKED"
@@ -426,6 +443,15 @@ if [ "$rc" -eq 1 ] && printf "%s" "$out" | grep -q "\[FAIL\]    IT09 — Failed 
     pass_test "RF2_R15_2" "IT09 fails explicitly when post-drift topic restoration fails"
 else
     fail_test "RF2_R15_2" "IT09 failed to catch restoration failure (rc=${rc})"
+fi
+
+# RF3_F03_1: NET04 rejects Docker/image prerequisite failure (never false PASS) (F03)
+rc="$(run_r10_scenario "net04prereq" "net04_prereq_err")"
+out="$(cat "${R10_STATE}/net04prereq/output.log")"
+if [ "$rc" -eq 1 ] && printf "%s" "$out" | grep -q "\[FAIL\]    NET04 — Structured NET04 assertion failed: unreachable endpoint failed due to client/Docker prerequisite error"; then
+    pass_test "RF3_F03_1" "NET04 rejects client/image prerequisite error as FAIL (never false negative-test PASS)"
+else
+    fail_test "RF3_F03_1" "NET04 did not reject prerequisite error cleanly (rc=${rc})"
 fi
 
 # ==============================================================================
@@ -549,6 +575,16 @@ R12_LOG="${R12_DIR}/docker.log"
 make_mock_bin "$R12_DIR" "docker" '
 printf "%s\n" "$*" >> "'"${R12_LOG}"'"
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
+if [ "$1" = "info" ]; then
+    if [[ "$*" == *"{{.ID}}"* ]]; then
+        if [ "${MOCK_R12_DAEMON_ID:-mock-daemon-A}" = "FAIL" ]; then
+            echo "daemon unreachable" >&2
+            exit 1
+        fi
+        echo "${MOCK_R12_DAEMON_ID:-mock-daemon-A}"
+        exit 0
+    fi
+fi
 if [ "$1" = "ps" ]; then
     for a in "$@"; do if [[ "$a" == volume=* ]]; then exit 0; fi; done
     case "${MOCK_R12_SCENARIO:-}" in
@@ -646,16 +682,41 @@ else
     fail_test "RF2_R12_5" "Missing run manifest was allowed"
 fi
 
-# RF2_R12_6: Valid manifest-bound AND explicit --confirm-volume-only purges succeed
+# RF2_R12_6: Valid daemon-bound manifest AND explicit --confirm-volume-only purges succeed
 VALID_M="${TMP_BASE}/valid_m.json"
-printf '{"run_id":"run12","project":"r12-proj","repo_root":"%s","owned_by_current_run":true}\n' "$REPO_ROOT" > "$VALID_M"
-if MOCK_R12_SCENARIO=valid_manifest KIQ_DOCKER_BIN="${R12_DIR}/docker" COMPOSE_PROJECT_NAME="r12-proj" \
+printf '{"run_id":"run12","project":"r12-proj","repo_root":"%s","docker_daemon_id":"mock-daemon-A","owned_by_current_run":true}\n' "$REPO_ROOT" > "$VALID_M"
+if MOCK_R12_DAEMON_ID="mock-daemon-A" MOCK_R12_SCENARIO=valid_manifest KIQ_DOCKER_BIN="${R12_DIR}/docker" COMPOSE_PROJECT_NAME="r12-proj" \
     "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "r12-proj" --run-manifest "$VALID_M" --run-id "run12" >/dev/null 2>&1 && \
    MOCK_R12_SCENARIO=valid_vol_only_optin KIQ_DOCKER_BIN="${R12_DIR}/docker" COMPOSE_PROJECT_NAME="r12-proj" \
     "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "r12-proj" --confirm-volume-only >/dev/null 2>&1; then
-    pass_test "RF2_R12_6" "Valid verified manifest-bound and explicit --confirm-volume-only purges succeed"
+    pass_test "RF2_R12_6" "Valid verified daemon-bound manifest and explicit --confirm-volume-only purges succeed"
 else
     fail_test "RF2_R12_6" "Valid verified purge failed"
+fi
+
+# RF3_F01_1: Manifest created against daemon A MUST NOT authorize cleanup against daemon B (F01)
+: > "$R12_LOG"
+if ! MOCK_R12_DAEMON_ID="mock-daemon-B" MOCK_R12_SCENARIO=valid_manifest KIQ_DOCKER_BIN="${R12_DIR}/docker" COMPOSE_PROJECT_NAME="r12-proj" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "r12-proj" --run-manifest "$VALID_M" --run-id "run12" >/dev/null 2>&1 && \
+   [ -f "$VALID_M" ] && ! grep -q "down\|volume rm" "$R12_LOG"; then
+    pass_test "RF3_F01_1" "Manifest created for daemon A rejected on daemon B (zero mutations, manifest preserved)"
+else
+    fail_test "RF3_F01_1" "Cross-daemon manifest was accepted or caused mutation"
+fi
+
+# RF3_F01_2: Legacy manifest missing docker_daemon_id AND unverifiable current daemon ID both rejected (F01)
+LEGACY_M="${TMP_BASE}/legacy_m.json"
+printf '{"run_id":"run12","project":"r12-proj","repo_root":"%s","owned_by_current_run":true}\n' "$REPO_ROOT" > "$LEGACY_M"
+: > "$R12_LOG"
+f01_2_ok=true
+MOCK_R12_DAEMON_ID="mock-daemon-A" MOCK_R12_SCENARIO=valid_manifest KIQ_DOCKER_BIN="${R12_DIR}/docker" COMPOSE_PROJECT_NAME="r12-proj" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "r12-proj" --run-manifest "$LEGACY_M" --run-id "run12" >/dev/null 2>&1 && f01_2_ok=false
+MOCK_R12_DAEMON_ID="FAIL" MOCK_R12_SCENARIO=valid_manifest KIQ_DOCKER_BIN="${R12_DIR}/docker" COMPOSE_PROJECT_NAME="r12-proj" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "r12-proj" --run-manifest "$VALID_M" --run-id "run12" >/dev/null 2>&1 && f01_2_ok=false
+if [ "$f01_2_ok" = "true" ] && [ -f "$LEGACY_M" ] && [ -f "$VALID_M" ] && ! grep -q "down\|volume rm" "$R12_LOG"; then
+    pass_test "RF3_F01_2" "Legacy manifest without docker_daemon_id and unverifiable daemon ID rejected (zero mutations, manifests preserved)"
+else
+    fail_test "RF3_F01_2" "Legacy or unverifiable daemon ID manifest guard failed"
 fi
 
 # ==============================================================================
@@ -750,6 +811,16 @@ fi
 R14_DIR="${TMP_BASE}/r14"
 make_mock_bin "$R14_DIR" "docker" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
+if [ "$1" = "info" ]; then
+    if [[ "$*" == *"{{.ID}}"* ]]; then
+        if [ "${MOCK_R12_DAEMON_ID:-mock-daemon-A}" = "FAIL" ]; then
+            echo "daemon unreachable" >&2
+            exit 1
+        fi
+        echo "${MOCK_R12_DAEMON_ID:-mock-daemon-A}"
+        exit 0
+    fi
+fi
 if [ "$1" = "info" ]; then echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu 22.04"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then
     if [ "${MOCK_R14_CTX:-}" = "show_fail" ]; then exit 1; fi
@@ -846,6 +917,28 @@ if [ "$rc" -eq 0 ] && python3 -c 'import json, sys; d = json.loads(sys.argv[1]);
     pass_test "RF2_R14_5" "Confirmed sufficient Docker storage (90 GiB) returns PASS (exit 0)"
 else
     fail_test "RF2_R14_5" "Confirmed sufficient storage failed (rc=${rc})"
+fi
+
+# RF3_F02_1: Unresolved daemon identity MUST fail closed (BLOCKED, exit 1) even when storage probe succeeds (90 GiB) AND even with PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true (F02)
+rc1=0; rc2=0
+out1="$(MOCK_R14_CTX=inspect_fail MOCK_R14_DISK=90g KIQ_DOCKER_BIN="${R14_DIR}/docker" COMPOSE_PROJECT_NAME="r14-proj" \
+    "${REPO_ROOT}/scripts/preflight.sh" --json 2>/dev/null)" || rc1=$?
+out2="$(MOCK_R14_CTX=weird_ep MOCK_R14_DISK=90g PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true KIQ_DOCKER_BIN="${R14_DIR}/docker" COMPOSE_PROJECT_NAME="r14-proj" \
+    "${REPO_ROOT}/scripts/preflight.sh" --json 2>/dev/null)" || rc2=$?
+if [ "$rc1" -eq 1 ] && [ "$rc2" -eq 1 ] && python3 -c '
+import json, sys
+for raw in sys.argv[1:3]:
+    d = json.loads(raw)
+    by_id = {c["id"]: c["status"] for c in d["checks"]}
+    assert d["daemon_topology"] == "unknown", d
+    assert by_id["docker_storage"] == "PASS", by_id
+    assert by_id["daemon_identity"] == "UNKNOWN", by_id
+    assert d["summary"]["mandatory_unknown"] >= 1, d["summary"]
+    assert d["verdict"] == "BLOCKED", d["verdict"]
+' "$out1" "$out2"; then
+    pass_test "RF3_F02_1" "Unresolved daemon identity blocks startup (BLOCKED, exit 1) even when storage probe passes (90 GiB) and storage override is set"
+else
+    fail_test "RF3_F02_1" "Unresolved daemon identity was not enforced as mandatory precondition (rc1=${rc1}, rc2=${rc2})"
 fi
 
 printf "\nKIQ-PR01-FIX02 Review Remediation Summary: passed=%d failed=%d\n" "$PASS_COUNT" "$FAIL_COUNT"

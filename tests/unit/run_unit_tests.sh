@@ -65,6 +65,7 @@ make_mock_bin "$UT02_DIR" "docker" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
 if [ "$1" = "info" ]; then echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu 22.04"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "default"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 0; fi
 if [ "$1" = "network" ] && [ "$2" = "ls" ]; then exit 0; fi
 if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi
@@ -146,6 +147,7 @@ make_mock_bin "$UT03_DIR" "docker" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
 if [ "$1" = "info" ]; then echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu 22.04"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "default"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 0; fi
 if [ "$1" = "network" ] && [ "$2" = "ls" ]; then exit 0; fi
 if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi
@@ -795,6 +797,7 @@ make_mock_bin "$UT23_DIR" "docker-missing-img" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.29.0"; exit 0; fi
 if [ "$1" = "info" ]; then echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu 22.04"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "default"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
 if [ "$1" = "compose" ] && [[ "$*" == *"config --quiet"* ]]; then exit 0; fi
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 1; fi
 if [ "$1" = "manifest" ] && [ "$2" = "inspect" ]; then echo "no such manifest" >&2; exit 1; fi

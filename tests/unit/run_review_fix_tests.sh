@@ -50,6 +50,7 @@ make_mock_bin "$R01_DIR" "docker" '
 printf "%s\n" "$*" >> "'"${R01_LOG}"'"
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "default"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
 if [ "$1" = "version" ]; then echo "Docker Client=29 Server=29 Arch=arm64"; exit 0; fi
 if [ "$1" = "ps" ]; then
     case "${MOCK_R01_SCENARIO:-}" in
@@ -73,6 +74,10 @@ if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
     esac
 fi
 if [ "$1" = "info" ]; then
+    if [[ "$*" == *"{{.ID}}"* ]]; then
+        echo "mock-daemon-r01"
+        exit 0
+    fi
     if [ "${MOCK_R01_SCENARIO:-}" = "cleanup_fail" ]; then
         echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu"
         exit 0
@@ -439,7 +444,8 @@ R04_DIR="${TMP_BASE}/r04"
 make_mock_bin "$R04_DIR" "docker" '
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
 if [ "$1" = "info" ]; then echo "linux|x86_64|8|17179869184|/var/lib/docker|overlay2|Ubuntu"; exit 0; fi
-if [ "$1" = "context" ]; then echo "default"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "default"; exit 0; fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
 if [ "$1" = "image" ]; then exit 0; fi
 if [ "$1" = "ps" ] || [ "$1" = "network" ] || [ "$1" = "volume" ]; then exit 0; fi
 if [ "$1" = "run" ]; then
