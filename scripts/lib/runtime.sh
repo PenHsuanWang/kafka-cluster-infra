@@ -117,10 +117,12 @@ kiq_resolve_repo_root() {
     printf "%s\n" "$dir"
 }
 
-# Portable bounded command execution (R04):
-#   - Preserves original stdin/stdout/stderr across ALL backends (no heredoc on stdin)
-#   - Enforces SIGTERM -> SIGKILL escalation for SIGTERM-resistant processes/trees
-#   - Returns command exit code, or 124 on timeout
+# Portable bounded command execution (R04, R13):
+#   - Preserves original stdin/stdout/stderr across ALL supported backends
+#   - Enforces process-group SIGTERM -> SIGKILL escalation even when the leader
+#     exits on SIGTERM while a child ignores SIGTERM or keeps stdout/stderr open
+#   - Rejects unsupported platforms lacking GNU timeout, gtimeout, and python3
+#   - Returns command exit code, 124 on timeout, or 2 on usage/platform error
 kiq_run_with_timeout() {
     local timeout_sec="$1"
     shift
@@ -158,59 +160,59 @@ kiq_run_with_timeout() {
 
     if command -v python3 >/dev/null 2>&1; then
         # Pass Python code via -c so stdin (fd 0) is inherited untouched by the child process.
+        # On timeout, signal the entire process group with SIGTERM, wait up to kill_grace
+        # for the entire process group to exit (not just the leader PID), then unconditionally
+        # SIGKILL any surviving process-group members so SIGTERM-ignoring children or open
+        # stdout/stderr descriptors cannot survive or hang command substitution (R13).
         python3 -c '
-import os, signal, subprocess, sys
+import os, signal, subprocess, sys, time
+
 timeout_sec = int(sys.argv[1])
 kill_grace = int(sys.argv[2])
 cmd = sys.argv[3:]
+
+def pgrp_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
 proc = subprocess.Popen(cmd, start_new_session=True)
+pgid = proc.pid
 try:
     sys.exit(proc.wait(timeout=timeout_sec))
 except subprocess.TimeoutExpired:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    grace_deadline = time.monotonic() + kill_grace
+    while time.monotonic() < grace_deadline:
+        proc.poll()
+        if proc.returncode is not None and not pgrp_alive(pgid):
+            break
+        time.sleep(0.05)
+
+    # Always SIGKILL any surviving process in the owned process group (even if leader exited)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     try:
-        proc.wait(timeout=kill_grace)
+        proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            pass
+        pass
     sys.exit(124)
 ' "$timeout_sec" "$kill_grace" "$@"
         return $?
     fi
 
-    # Pure POSIX/Bash fallback watchdog (preserves stdin)
-    "$@" &
-    local cmd_pid=$!
-    (
-        sleep "$timeout_sec"
-        kill -TERM "$cmd_pid" 2>/dev/null || true
-        sleep "$kill_grace"
-        kill -KILL "$cmd_pid" 2>/dev/null || true
-    ) >/dev/null 2>&1 &
-    local watcher_pid=$!
-
-    local rc=0
-    if wait "$cmd_pid" 2>/dev/null; then
-        rc=0
-    else
-        rc=$?
-    fi
-    kill "$watcher_pid" 2>/dev/null || true
-    wait "$watcher_pid" 2>/dev/null || true
-
-    if [ "$rc" -eq 143 ] || [ "$rc" -eq 137 ]; then
-        return 124
-    fi
-    return "$rc"
+    kiq_log_err "Unsupported platform: bounded execution requires GNU timeout, gtimeout, or python3 (stdin-safe process-group termination cannot be guaranteed without them)."
+    return 2
 }
 
 # Safe integer increment helper (never triggers set -e when starting from 0)
@@ -777,18 +779,36 @@ kiq_docker_timeout() {
     fi
 }
 
-# Detect Docker Compose CLI (prefer modern `docker compose`, allow documented legacy fallback)
+# Detect Docker Compose CLI with bounded version detection & context propagation (R13)
 kiq_detect_compose_cmd() {
     KIQ_COMPOSE_MODE=""
     KIQ_COMPOSE_VERSION=""
+    KIQ_LEGACY_DOCKER_HOST=""
 
     if ! command -v "$KIQ_DOCKER_BIN" >/dev/null 2>&1; then
         kiq_log_err "Docker CLI ('${KIQ_DOCKER_BIN}') is not installed or not in PATH"
         return 1
     fi
 
+    local detect_timeout="${COMMAND_TIMEOUT_SECONDS:-15}"
     local ver_out=""
-    if ver_out="$(kiq_docker compose version --short 2>/dev/null)" || ver_out="$(kiq_docker compose version 2>/dev/null)"; then
+    local ver_rc=0
+
+    ver_out="$(kiq_docker_timeout "$detect_timeout" compose version --short 2>/dev/null)" || ver_rc=$?
+    if [ "$ver_rc" -eq 124 ]; then
+        kiq_log_err "Timed out (${detect_timeout}s) detecting 'docker compose' version"
+        return 124
+    fi
+    if [ "$ver_rc" -ne 0 ]; then
+        ver_rc=0
+        ver_out="$(kiq_docker_timeout "$detect_timeout" compose version 2>/dev/null)" || ver_rc=$?
+        if [ "$ver_rc" -eq 124 ]; then
+            kiq_log_err "Timed out (${detect_timeout}s) detecting 'docker compose' version"
+            return 124
+        fi
+    fi
+
+    if [ "$ver_rc" -eq 0 ] && [ -n "$ver_out" ]; then
         KIQ_COMPOSE_MODE="plugin"
         KIQ_COMPOSE_VERSION="$ver_out"
         export KIQ_COMPOSE_MODE KIQ_COMPOSE_VERSION
@@ -797,14 +817,38 @@ kiq_detect_compose_cmd() {
 
     # Documented legacy fallback (`docker-compose` v2+ standalone binary)
     if command -v "$KIQ_LEGACY_COMPOSE_BIN" >/dev/null 2>&1; then
-        if ver_out="$("$KIQ_LEGACY_COMPOSE_BIN" version --short 2>/dev/null)" || ver_out="$("$KIQ_LEGACY_COMPOSE_BIN" --version 2>/dev/null)"; then
+        ver_rc=0
+        ver_out="$(kiq_run_with_timeout "$detect_timeout" "$KIQ_LEGACY_COMPOSE_BIN" version --short 2>/dev/null)" || ver_rc=$?
+        if [ "$ver_rc" -eq 124 ]; then
+            kiq_log_err "Timed out (${detect_timeout}s) detecting '${KIQ_LEGACY_COMPOSE_BIN}' version"
+            return 124
+        fi
+        if [ "$ver_rc" -ne 0 ]; then
+            ver_rc=0
+            ver_out="$(kiq_run_with_timeout "$detect_timeout" "$KIQ_LEGACY_COMPOSE_BIN" --version 2>/dev/null)" || ver_rc=$?
+            if [ "$ver_rc" -eq 124 ]; then
+                kiq_log_err "Timed out (${detect_timeout}s) detecting '${KIQ_LEGACY_COMPOSE_BIN}' version"
+                return 124
+            fi
+        fi
+
+        if [ "$ver_rc" -eq 0 ] && [ -n "$ver_out" ]; then
             if [[ "$ver_out" =~ (^|[[:space:]v])1\. ]]; then
                 kiq_log_err "Unsupported legacy docker-compose v1 detected (${ver_out}). Install Docker Compose v2+ plugin ('docker compose')."
                 return 1
             fi
+            # Guarantee consistent Docker context propagation for standalone Compose (R13)
+            if [ -n "${DOCKER_CONTEXT:-}" ]; then
+                local ctx_host=""
+                if ! ctx_host="$(kiq_docker_timeout "$detect_timeout" context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || [ -z "$ctx_host" ]; then
+                    kiq_log_err "Cannot propagate DOCKER_CONTEXT='${DOCKER_CONTEXT}' to standalone '${KIQ_LEGACY_COMPOSE_BIN}': failed to resolve context endpoint. Use modern 'docker compose' plugin."
+                    return 1
+                fi
+                KIQ_LEGACY_DOCKER_HOST="$ctx_host"
+            fi
             KIQ_COMPOSE_MODE="legacy"
             KIQ_COMPOSE_VERSION="$ver_out"
-            export KIQ_COMPOSE_MODE KIQ_COMPOSE_VERSION
+            export KIQ_COMPOSE_MODE KIQ_COMPOSE_VERSION KIQ_LEGACY_DOCKER_HOST
             kiq_log_warn "Using fallback '${KIQ_LEGACY_COMPOSE_BIN}' (${ver_out}); prefer modern 'docker compose' plugin."
             return 0
         fi
@@ -814,10 +858,10 @@ kiq_detect_compose_cmd() {
     return 1
 }
 
-# Execute Compose command scoped to resolved project, compose file, and repo root (no eval)
+# Execute Compose command scoped to resolved project, compose file, repo root, and Docker context (no eval)
 kiq_compose() {
     if [ -z "${KIQ_COMPOSE_MODE:-}" ]; then
-        kiq_detect_compose_cmd || return 1
+        kiq_detect_compose_cmd || return $?
     fi
 
     if [ "$KIQ_COMPOSE_MODE" = "plugin" ]; then
@@ -827,11 +871,20 @@ kiq_compose() {
             -p "$COMPOSE_PROJECT_NAME" \
             "$@"
     else
-        "$KIQ_LEGACY_COMPOSE_BIN" \
-            -f "$KIQ_COMPOSE_FILE" \
-            --project-directory "$KIQ_REPO_ROOT" \
-            -p "$COMPOSE_PROJECT_NAME" \
-            "$@"
+        if [ -n "${KIQ_LEGACY_DOCKER_HOST:-}" ]; then
+            DOCKER_HOST="$KIQ_LEGACY_DOCKER_HOST" DOCKER_CONTEXT="$DOCKER_CONTEXT" \
+                "$KIQ_LEGACY_COMPOSE_BIN" \
+                -f "$KIQ_COMPOSE_FILE" \
+                --project-directory "$KIQ_REPO_ROOT" \
+                -p "$COMPOSE_PROJECT_NAME" \
+                "$@"
+        else
+            "$KIQ_LEGACY_COMPOSE_BIN" \
+                -f "$KIQ_COMPOSE_FILE" \
+                --project-directory "$KIQ_REPO_ROOT" \
+                -p "$COMPOSE_PROJECT_NAME" \
+                "$@"
+        fi
     fi
 }
 
@@ -840,7 +893,7 @@ kiq_compose_timeout() {
     local timeout_sec="$1"
     shift
     if [ -z "${KIQ_COMPOSE_MODE:-}" ]; then
-        kiq_detect_compose_cmd || return 1
+        kiq_detect_compose_cmd || return $?
     fi
 
     if [ "$KIQ_COMPOSE_MODE" = "plugin" ]; then
@@ -850,17 +903,29 @@ kiq_compose_timeout() {
             -p "$COMPOSE_PROJECT_NAME" \
             "$@"
     else
-        kiq_run_with_timeout "$timeout_sec" "$KIQ_LEGACY_COMPOSE_BIN" \
-            -f "$KIQ_COMPOSE_FILE" \
-            --project-directory "$KIQ_REPO_ROOT" \
-            -p "$COMPOSE_PROJECT_NAME" \
-            "$@"
+        if [ -n "${KIQ_LEGACY_DOCKER_HOST:-}" ]; then
+            DOCKER_HOST="$KIQ_LEGACY_DOCKER_HOST" DOCKER_CONTEXT="$DOCKER_CONTEXT" \
+                kiq_run_with_timeout "$timeout_sec" "$KIQ_LEGACY_COMPOSE_BIN" \
+                -f "$KIQ_COMPOSE_FILE" \
+                --project-directory "$KIQ_REPO_ROOT" \
+                -p "$COMPOSE_PROJECT_NAME" \
+                "$@"
+        else
+            kiq_run_with_timeout "$timeout_sec" "$KIQ_LEGACY_COMPOSE_BIN" \
+                -f "$KIQ_COMPOSE_FILE" \
+                --project-directory "$KIQ_REPO_ROOT" \
+                -p "$COMPOSE_PROJECT_NAME" \
+                "$@"
+        fi
     fi
 }
 
-# Verify that project identity is unambiguous and does not collide with another working dir (R03)
+# Verify that project identity is unambiguous and does not collide with another working dir (R03, R12)
 # Usage: kiq_verify_project_identity [strict]
-# When mode is "strict" (used by destructive purge), bypass flags are strictly disallowed.
+# In "strict" mode (used by destructive purge):
+#   - Disallows ALLOW_CROSS_DIR_PROJECT bypass
+#   - Rejects existing containers lacking com.docker.compose.project.working_dir
+#   - Distinguishes absent network from failed network ls / inspect (fail-closed)
 kiq_verify_project_identity() {
     local mode="${1:-standard}"
 
@@ -869,35 +934,56 @@ kiq_verify_project_identity() {
         return 1
     fi
 
-    local existing_dirs
-    if ! existing_dirs="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
+    local existing_rows
+    if ! existing_rows="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
         ps -a \
             --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
-            --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null)"; then
+            --format '{{.ID}}|{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null)"; then
         kiq_log_err "Failed to query Docker daemon for project '${COMPOSE_PROJECT_NAME}' ownership"
         return 1
     fi
 
-    local dir_line
-    while IFS= read -r dir_line; do
-        [ -z "$dir_line" ] && continue
+    KIQ_VERIFIED_PROJECT_CONTAINERS=0
+    local row cid dir_line
+    while IFS= read -r row; do
+        [ -z "$row" ] && continue
+        IFS='|' read -r cid dir_line <<< "$row"
+        # Backward compatibility for mocks that emit only a working_dir string without '|'
+        if [ "$row" = "$cid" ]; then
+            dir_line="$row"
+            cid="unknown"
+        fi
+        if [ -z "$dir_line" ]; then
+            if [ "$mode" = "strict" ]; then
+                kiq_log_err "Project identity ambiguous: container '${cid}' for project '${COMPOSE_PROJECT_NAME}' is missing com.docker.compose.project.working_dir label"
+                return 1
+            fi
+            continue
+        fi
         if [ "$dir_line" != "$KIQ_REPO_ROOT" ]; then
             if [ "$mode" = "strict" ] || [ "${ALLOW_CROSS_DIR_PROJECT:-false}" != "true" ]; then
-                kiq_log_err "Project identity conflict: project '${COMPOSE_PROJECT_NAME}' has existing containers owned by '${dir_line}', not '${KIQ_REPO_ROOT}'."
+                kiq_log_err "Project identity conflict: project '${COMPOSE_PROJECT_NAME}' has existing container '${cid}' owned by '${dir_line}', not '${KIQ_REPO_ROOT}'."
                 kiq_log_err "Refusing to mutate an unrelated project."
                 return 1
             fi
+        else
+            KIQ_VERIFIED_PROJECT_CONTAINERS=$((KIQ_VERIFIED_PROJECT_CONTAINERS + 1))
         fi
-    done <<< "$existing_dirs"
+    done <<< "$existing_rows"
 
-    # In strict mode, also verify project network ownership if network already exists
+    # In strict mode, distinguish absent network from failed network ls / inspect (R12)
     if [ "$mode" = "strict" ]; then
         local net_name
         net_name="$(kiq_project_network_name)"
-        if kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network inspect "$net_name" >/dev/null 2>&1; then
-            local net_proj
+        local all_nets=""
+        if ! all_nets="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network ls --format '{{.Name}}' 2>/dev/null)"; then
+            kiq_log_err "Strict ownership check aborted: failed to list Docker networks"
+            return 1
+        fi
+        if printf "%s\n" "$all_nets" | awk -v n="$net_name" '$0 == n {found=1; exit} END {exit found ? 0 : 1}'; then
+            local net_proj=""
             if ! net_proj="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$net_name" 2>/dev/null)"; then
-                kiq_log_err "Failed to inspect ownership label of network '${net_name}'"
+                kiq_log_err "Strict ownership check aborted: failed to inspect existing network '${net_name}'"
                 return 1
             fi
             if [ "$net_proj" != "$COMPOSE_PROJECT_NAME" ]; then
@@ -908,6 +994,47 @@ kiq_verify_project_identity() {
     fi
 
     return 0
+}
+
+# Verify a current-run ownership manifest (used by integration runner & strict purge) (R10, R12)
+kiq_verify_run_manifest() {
+    local manifest_path="$1"
+    local expected_run_id="$2"
+    if [ -z "$manifest_path" ] || [ -z "$expected_run_id" ]; then
+        return 1
+    fi
+    if [ ! -f "$manifest_path" ]; then
+        kiq_log_err "Run ownership manifest missing: ${manifest_path}"
+        return 1
+    fi
+    python3 -c '
+import json, sys
+path, exp_run, exp_proj, exp_root = sys.argv[1:5]
+try:
+    with open(path) as f:
+        data = json.load(f)
+except Exception as exc:
+    print(f"invalid manifest JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    print("manifest is not a JSON object", file=sys.stderr)
+    sys.exit(1)
+if data.get("owned_by_current_run") is not True:
+    print("manifest missing owned_by_current_run=true", file=sys.stderr)
+    sys.exit(1)
+actual_run = data.get("run_id")
+if actual_run != exp_run:
+    print(f"manifest run_id mismatch: {actual_run} != {exp_run}", file=sys.stderr)
+    sys.exit(1)
+actual_proj = data.get("project")
+if actual_proj != exp_proj:
+    print(f"manifest project mismatch: {actual_proj} != {exp_proj}", file=sys.stderr)
+    sys.exit(1)
+actual_root = data.get("repo_root")
+if actual_root != exp_root:
+    print(f"manifest repo_root mismatch: {actual_root} != {exp_root}", file=sys.stderr)
+    sys.exit(1)
+' "$manifest_path" "$expected_run_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT"
 }
 
 # Verify a single volume is strictly owned by this project (fail-closed on inspect errors) (R03)

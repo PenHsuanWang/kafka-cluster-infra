@@ -37,6 +37,10 @@ exec_compose() {
                 "$@"
         fi
     else
+        if [ -n "${KIQ_LEGACY_DOCKER_HOST:-}" ]; then
+            export DOCKER_HOST="$KIQ_LEGACY_DOCKER_HOST"
+            export DOCKER_CONTEXT="$DOCKER_CONTEXT"
+        fi
         exec "$KIQ_LEGACY_COMPOSE_BIN" \
             -f "$KIQ_COMPOSE_FILE" \
             --project-directory "$KIQ_REPO_ROOT" \
