@@ -58,20 +58,28 @@ CHECKS_LOG=""
 PASS_COUNT=0
 WARN_COUNT=0
 UNKNOWN_COUNT=0
+MANDATORY_UNKNOWN_COUNT=0
 FATAL_COUNT=0
 DAEMON_TOPOLOGY="unknown"
+ACTIVE_OVERRIDES=""
 
 record_check() {
     local id="$1"
     local status="$2"
     local detail="$3"
+    local is_mandatory="${4:-false}"
     detail="$(printf "%s" "$detail" | tr '\t\r\n' '   ')"
     CHECKS_LOG="${CHECKS_LOG}${id}"$'\t'"${status}"$'\t'"${detail}"$'\n'
 
     case "$status" in
         PASS)    PASS_COUNT=$((PASS_COUNT + 1)) ;;
         WARNING) WARN_COUNT=$((WARN_COUNT + 1)) ;;
-        UNKNOWN) UNKNOWN_COUNT=$((UNKNOWN_COUNT + 1)) ;;
+        UNKNOWN)
+            UNKNOWN_COUNT=$((UNKNOWN_COUNT + 1))
+            if [ "$is_mandatory" = "true" ]; then
+                MANDATORY_UNKNOWN_COUNT=$((MANDATORY_UNKNOWN_COUNT + 1))
+            fi
+            ;;
         FATAL)   FATAL_COUNT=$((FATAL_COUNT + 1)) ;;
     esac
 
@@ -91,8 +99,8 @@ emit_report_and_exit() {
     if [ "$FATAL_COUNT" -gt 0 ]; then
         verdict="FATAL"
         exit_code=1
-    elif [ "$UNKNOWN_COUNT" -gt 0 ] && [ "${PREFLIGHT_STRICT_STORAGE:-false}" = "true" ]; then
-        verdict="FATAL"
+    elif [ "$MANDATORY_UNKNOWN_COUNT" -gt 0 ]; then
+        verdict="BLOCKED"
         exit_code=1
     elif [ "$WARN_COUNT" -gt 0 ] || [ "$UNKNOWN_COUNT" -gt 0 ]; then
         verdict="WARNING"
@@ -102,7 +110,7 @@ emit_report_and_exit() {
     if [ "$OUTPUT_JSON" = "true" ]; then
         python3 -c '
 import json, sys
-verdict, p, w, u, f, project, profile, version, topo, raw = sys.argv[1:11]
+verdict, p, w, u, mu, f, project, profile, version, topo, overrides_raw, raw = sys.argv[1:13]
 checks = []
 for line in raw.splitlines():
     if not line.strip():
@@ -117,19 +125,24 @@ print(json.dumps({
     "profile": profile,
     "kafka_version": version,
     "daemon_topology": topo,
+    "overrides": [x for x in overrides_raw.split() if x],
     "summary": {
         "pass": int(p),
         "warning": int(w),
         "unknown": int(u),
+        "mandatory_unknown": int(mu),
         "fatal": int(f),
     },
     "checks": checks,
 }, indent=2))
-' "$verdict" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$FATAL_COUNT" \
-  "${COMPOSE_PROJECT_NAME:-}" "${RESOURCE_PROFILE:-}" "${KAFKA_VERSION:-}" "$DAEMON_TOPOLOGY" "$CHECKS_LOG"
+' "$verdict" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$MANDATORY_UNKNOWN_COUNT" "$FATAL_COUNT" \
+  "${COMPOSE_PROJECT_NAME:-}" "${RESOURCE_PROFILE:-}" "${KAFKA_VERSION:-}" "$DAEMON_TOPOLOGY" "$ACTIVE_OVERRIDES" "$CHECKS_LOG"
     else
-        printf "\nPreflight Summary: verdict=%s (topology=%s, pass=%d, warning=%d, unknown=%d, fatal=%d)\n" \
-            "$verdict" "$DAEMON_TOPOLOGY" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$FATAL_COUNT"
+        printf "\nPreflight Summary: verdict=%s (topology=%s, pass=%d, warning=%d, unknown=%d, mandatory_unknown=%d, fatal=%d)\n" \
+            "$verdict" "$DAEMON_TOPOLOGY" "$PASS_COUNT" "$WARN_COUNT" "$UNKNOWN_COUNT" "$MANDATORY_UNKNOWN_COUNT" "$FATAL_COUNT"
+        if [ -n "$ACTIVE_OVERRIDES" ]; then
+            printf "Active overrides: %s\n" "$ACTIVE_OVERRIDES"
+        fi
     fi
     exit "$exit_code"
 }
@@ -166,43 +179,80 @@ if ! DOCKER_INFO_RAW="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
 fi
 
 IFS='|' read -r D_OSTYPE D_ARCH D_NCPU D_MEM_BYTES D_ROOT_DIR D_DRIVER D_OS <<< "$DOCKER_INFO_RAW"
-ACTIVE_CONTEXT="${DOCKER_CONTEXT:-$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context show 2>/dev/null || echo 'unknown')}"
-DOCKER_ENDPOINT="${DOCKER_HOST:-}"
-if [ -z "$DOCKER_ENDPOINT" ] && [ -n "$ACTIVE_CONTEXT" ] && [ "$ACTIVE_CONTEXT" != "unknown" ]; then
-    DOCKER_ENDPOINT="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context inspect "$ACTIVE_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+
+# Resolve effective Docker endpoint strictly by Docker CLI precedence (R14):
+#   1. Explicit DOCKER_CONTEXT (passed via --context to kiq_docker) -> must inspect context
+#   2. Else explicit DOCKER_HOST env var
+#   3. Else active context from `docker context show` + `docker context inspect`
+# NEVER silently assume local_linux if context inspection fails!
+ACTIVE_CONTEXT="unknown"
+DOCKER_ENDPOINT="unknown"
+ENDPOINT_RESOLUTION_FAILED=false
+
+if [ -n "${DOCKER_CONTEXT:-}" ]; then
+    ACTIVE_CONTEXT="$DOCKER_CONTEXT"
+    if ep_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context inspect "$ACTIVE_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" && [ -n "$ep_out" ]; then
+        DOCKER_ENDPOINT="$ep_out"
+    else
+        ENDPOINT_RESOLUTION_FAILED=true
+    fi
+elif [ -n "${DOCKER_HOST:-}" ]; then
+    ACTIVE_CONTEXT="DOCKER_HOST"
+    DOCKER_ENDPOINT="$DOCKER_HOST"
+else
+    if ctx_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context show 2>/dev/null)" && [ -n "$ctx_out" ]; then
+        ACTIVE_CONTEXT="$ctx_out"
+        if ep_out="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" context inspect "$ACTIVE_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" && [ -n "$ep_out" ]; then
+            DOCKER_ENDPOINT="$ep_out"
+        else
+            ENDPOINT_RESOLUTION_FAILED=true
+        fi
+    else
+        ENDPOINT_RESOLUTION_FAILED=true
+    fi
 fi
 
 HOST_OS="$(uname -s 2>/dev/null || echo 'Unknown')"
-case "${DOCKER_ENDPOINT:-}" in
-    ssh://*|tcp://*|http://*|https://*|tls://*)
-        DAEMON_TOPOLOGY="remote_daemon"
-        ;;
-    *)
-        case "${D_OS:-} ${ACTIVE_CONTEXT:-}" in
-            *"Docker Desktop"*|*"desktop-linux"*|*"colima"*|*"orbstack"*|*"lima"*)
-                DAEMON_TOPOLOGY="docker_desktop"
-                ;;
-            *"WSL"*|*"wsl"*|*"microsoft"*|*"Microsoft"*)
-                DAEMON_TOPOLOGY="wsl2"
-                ;;
-            *)
-                if [ "$HOST_OS" = "Linux" ] && [[ "${DOCKER_ENDPOINT:-unix:///var/run/docker.sock}" == unix://* ]]; then
-                    if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
-                        DAEMON_TOPOLOGY="wsl2"
-                    else
-                        DAEMON_TOPOLOGY="local_linux"
-                    fi
-                elif [ "$HOST_OS" = "Darwin" ]; then
+if [ "$ENDPOINT_RESOLUTION_FAILED" = "true" ] || [ "$DOCKER_ENDPOINT" = "unknown" ]; then
+    DAEMON_TOPOLOGY="unknown"
+else
+    case "$DOCKER_ENDPOINT" in
+        ssh://*|tcp://*|http://*|https://*|tls://*)
+            DAEMON_TOPOLOGY="remote_daemon"
+            ;;
+        unix://*)
+            case "${D_OS:-} ${ACTIVE_CONTEXT:-}" in
+                *"Docker Desktop"*|*"desktop-linux"*|*"colima"*|*"orbstack"*|*"lima"*)
                     DAEMON_TOPOLOGY="docker_desktop"
-                else
-                    DAEMON_TOPOLOGY="remote_daemon"
-                fi
-                ;;
-        esac
-        ;;
-esac
+                    ;;
+                *"WSL"*|*"wsl"*|*"microsoft"*|*"Microsoft"*)
+                    DAEMON_TOPOLOGY="wsl2"
+                    ;;
+                *)
+                    if [ "$HOST_OS" = "Linux" ]; then
+                        if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+                            DAEMON_TOPOLOGY="wsl2"
+                        else
+                            DAEMON_TOPOLOGY="local_linux"
+                        fi
+                    elif [ "$HOST_OS" = "Darwin" ]; then
+                        DAEMON_TOPOLOGY="docker_desktop"
+                    else
+                        DAEMON_TOPOLOGY="unknown"
+                    fi
+                    ;;
+            esac
+            ;;
+        *)
+            DAEMON_TOPOLOGY="unknown"
+            ;;
+    esac
+fi
 
-record_check "docker_daemon" "PASS" "Connected (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, endpoint=${DOCKER_ENDPOINT:-local-default}, os=${D_OS}, arch=${D_ARCH}, cpus=${D_NCPU}, driver=${D_DRIVER})"
+record_check "docker_daemon" "PASS" "Connected (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, endpoint=${DOCKER_ENDPOINT}, os=${D_OS}, arch=${D_ARCH}, cpus=${D_NCPU}, driver=${D_DRIVER})"
+if [ "$DAEMON_TOPOLOGY" = "unknown" ]; then
+    record_check "daemon_identity" "UNKNOWN" "Effective Docker daemon endpoint could not be authoritatively resolved (context=${ACTIVE_CONTEXT}); disabling client-side filesystem and socket assumptions" "false"
+fi
 
 # 3. Compose CLI availability
 if compose_err="$(kiq_detect_compose_cmd 2>&1)"; then
@@ -338,7 +388,14 @@ if [ "$STORAGE_MEASURED" = "true" ]; then
         record_check "docker_storage" "PASS" "Docker storage on ${STORAGE_SOURCE}: ${avail_gb} GiB available (existing owned volumes: ${EXISTING_VOL_COUNT})"
     fi
 else
-    record_check "docker_storage" "UNKNOWN" "Authoritative Docker daemon volume storage could not be verified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, RootDir=${D_ROOT_DIR}); refusing to substitute client filesystem capacity"
+    # Mandatory storage precondition fails closed by default when unverified (R14).
+    # Narrow explicit override PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true is recorded in output.
+    if [ "${PREFLIGHT_ALLOW_UNVERIFIED_STORAGE:-false}" = "true" ]; then
+        ACTIVE_OVERRIDES="${ACTIVE_OVERRIDES} PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true"
+        record_check "docker_storage" "UNKNOWN" "Authoritative Docker daemon storage unverified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}); continuing ONLY due to explicit override PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true" "false"
+    else
+        record_check "docker_storage" "UNKNOWN" "Mandatory precondition blocked: authoritative Docker daemon volume storage could not be verified (topology=${DAEMON_TOPOLOGY}, context=${ACTIVE_CONTEXT}, RootDir=${D_ROOT_DIR}); pull 'confluentinc/cp-kafka:${KAFKA_VERSION}' first ('make pull') or opt in explicitly with PREFLIGHT_ALLOW_UNVERIFIED_STORAGE=true" "true"
+    fi
 fi
 
 # 10. Host port availability & project ownership check (fail-closed on docker ps failure; no client socket bind for remote daemons) (R08)
@@ -386,8 +443,8 @@ JMX_EXPORTER_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${JMX_EXPORTER_HOST_PORT}
             PORT_CONFLICTS="${PORT_CONFLICTS} ${p_name}(${p_port} used by container ${other_owner})"
             continue
         fi
-        # Local socket bind test ONLY for local daemons (NEVER for remote_daemon!)
-        if [ "$DAEMON_TOPOLOGY" = "remote_daemon" ]; then
+        # Local socket bind test ONLY for confirmed local daemons (NEVER for remote_daemon or unknown!) (R14)
+        if [ "$DAEMON_TOPOLOGY" = "remote_daemon" ] || [ "$DAEMON_TOPOLOGY" = "unknown" ]; then
             REMOTE_HOST_PORT_UNVERIFIED=true
         elif command -v python3 >/dev/null 2>&1 && [ "${PREFLIGHT_SKIP_HOST_PORT_BIND_TEST:-false}" != "true" ]; then
             bind_rc=0
