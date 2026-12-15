@@ -25,6 +25,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/environment.sh
+. "${SCRIPT_DIR}/lib/environment.sh"
+# shellcheck source=scripts/lib/security.sh
+. "${SCRIPT_DIR}/lib/security.sh"
 
 OUTPUT_JSON=false
 CORE_ONLY="${PREFLIGHT_CORE_ONLY:-false}"
@@ -489,8 +493,17 @@ else
     PORT_CONFLICTS=""
     REMOTE_HOST_PORT_UNVERIFIED=false
     if [ "$KAFKA_RUNTIME" = "kraft" ]; then
-        # KRaft publishes only external broker + loopback JMX (+ UI/JMX Exporter when not --core-only)
-        CHECK_PORT_SPECS="
+        if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+            # Secure KRaft publishes ONLY external SASL_SSL broker ports (unauthenticated JMX/UI/exporter disabled by default)
+            CHECK_PORT_SPECS="
+EXTERNAL_KAFKA_1_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_1_PORT}
+EXTERNAL_KAFKA_2_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_2_PORT}
+EXTERNAL_KAFKA_3_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_3_PORT}
+"
+            EXPECTED_PORT_COUNT=3
+        else
+            # Plaintext KRaft publishes external broker + loopback JMX (+ UI/JMX Exporter when not --core-only)
+            CHECK_PORT_SPECS="
 EXTERNAL_KAFKA_1_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_1_PORT}
 EXTERNAL_KAFKA_2_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_2_PORT}
 EXTERNAL_KAFKA_3_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_3_PORT}
@@ -498,13 +511,14 @@ KAFKA_1_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_1_JMX_HOST_PORT}
 KAFKA_2_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_2_JMX_HOST_PORT}
 KAFKA_3_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_3_JMX_HOST_PORT}
 "
-        EXPECTED_PORT_COUNT=6
-        if [ "$CORE_ONLY" != "true" ]; then
-            CHECK_PORT_SPECS="${CHECK_PORT_SPECS}
+            EXPECTED_PORT_COUNT=6
+            if [ "$CORE_ONLY" != "true" ]; then
+                CHECK_PORT_SPECS="${CHECK_PORT_SPECS}
 KAFKA_UI_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_UI_HOST_PORT}
 JMX_EXPORTER_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${JMX_EXPORTER_HOST_PORT}
 "
-            EXPECTED_PORT_COUNT=8
+                EXPECTED_PORT_COUNT=8
+            fi
         fi
     else
         CHECK_PORT_SPECS="
@@ -633,9 +647,23 @@ for line in rows.splitlines():
     fi
 fi
 
-# 12. Security boundary warning for non-loopback PLAINTEXT bindings
-if [ "$KAFKA_EXTERNAL_BIND_ADDRESS" != "127.0.0.1" ] || [ "$LOCAL_ADMIN_BIND_ADDRESS" != "127.0.0.1" ]; then
-    record_check "security_boundary" "WARNING" "Non-loopback bind configured (external=${KAFKA_EXTERNAL_BIND_ADDRESS}, admin=${LOCAL_ADMIN_BIND_ADDRESS}). PR01 uses unencrypted/unauthenticated PLAINTEXT; restrict to trusted private networks only."
+# 12. Cross-environment manifest collision & security boundary check (WP03.1, WP03.4)
+if [ -n "${DAEMON_UUID:-}" ]; then
+    if env_col_msg="$(kiq_env_check_cross_env_collisions "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME" 2>&1)"; then
+        :
+    else
+        record_check "environment_isolation" "FATAL" "${env_col_msg}"
+    fi
+fi
+
+if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+    if ! command -v openssl >/dev/null 2>&1; then
+        record_check "security_boundary" "FATAL" "KAFKA_SECURITY_MODE=sasl_ssl requires 'openssl' for TLS certificate lifecycle validation"
+    else
+        record_check "security_boundary" "PASS" "Secure KRaft mode active (CONTROLLER:SSL mTLS, INTERNAL/EXTERNAL:SASL_SSL SCRAM-SHA-512, StandardAuthorizer deny-by-default; bind=${KAFKA_EXTERNAL_BIND_ADDRESS})"
+    fi
+elif [ "$KAFKA_EXTERNAL_BIND_ADDRESS" != "127.0.0.1" ] || [ "$LOCAL_ADMIN_BIND_ADDRESS" != "127.0.0.1" ]; then
+    record_check "security_boundary" "WARNING" "Non-loopback bind configured (external=${KAFKA_EXTERNAL_BIND_ADDRESS}, admin=${LOCAL_ADMIN_BIND_ADDRESS}). PLAINTEXT is unencrypted/unauthenticated; restrict to trusted private networks only."
 else
     record_check "security_boundary" "PASS" "Conservative loopback bind addresses active (127.0.0.1); PLAINTEXT not exposed externally"
 fi

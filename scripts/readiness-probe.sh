@@ -29,11 +29,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/security.sh
+. "${SCRIPT_DIR}/lib/security.sh"
 
 PROBE_TOPIC_PREFIX="kiq-readiness-probe-"
 MODE="internal"
 BOOTSTRAP_OVERRIDE=""
 EXPECTED_CLUSTER_ID=""
+CLIENT_CONFIG_FILE=""
 OUTPUT_JSON=false
 KEEP_TOPIC_ON_FAILURE=false
 
@@ -52,6 +55,11 @@ while [ "$#" -gt 0 ]; do
         --expected-cluster-id)
             [ "$#" -ge 2 ] || { kiq_log_err "--expected-cluster-id requires a value"; exit 2; }
             EXPECTED_CLUSTER_ID="$2"
+            shift 2
+            ;;
+        --command-config)
+            [ "$#" -ge 2 ] || { kiq_log_err "--command-config requires a client properties path"; exit 2; }
+            CLIENT_CONFIG_FILE="$2"
             shift 2
             ;;
         --json)
@@ -103,6 +111,46 @@ if [ "$MODE" = "internal" ] || [ "$MODE" = "docker-net" ] || [ "$MODE" = "host" 
     if [ -z "${KIQ_PROBE_CMD_RUNNER:-}" ]; then
         kiq_detect_compose_cmd || exit 2
         kiq_verify_project_identity || exit 2
+    fi
+fi
+
+# Secure client configuration validation (WP03.8, EU26):
+# NEVER silently downgrade to anonymous PLAINTEXT when KAFKA_SECURITY_MODE=sasl_ssl!
+PROBE_CONTAINER_CONFIG=""
+PROBE_CLIENT_MOUNT_DIR=""
+if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+    if [ "$MODE" = "internal" ]; then
+        if [ -z "${KIQ_PROBE_CMD_RUNNER:-}" ]; then
+            probe_did="$(kiq_get_docker_daemon_id)" || { kiq_log_err "Secure readiness probe aborted (no PLAINTEXT downgrade): cannot query Docker daemon identity"; exit 1; }
+            KIQ_ENV_SECRETS_DIR="$(kiq_sec_env_secrets_dir "$probe_did" "$COMPOSE_PROJECT_NAME")"
+            export KIQ_ENV_SECRETS_DIR
+            if ! kiq_sec_validate_environment_security "$KIQ_ENV_SECRETS_DIR" "$probe_did" "$COMPOSE_PROJECT_NAME"; then
+                kiq_log_err "Secure readiness probe aborted (no PLAINTEXT downgrade): missing or invalid environment security material"
+                exit 1
+            fi
+        fi
+        PROBE_CONTAINER_CONFIG="/etc/kafka/secrets/readiness-client.properties"
+    else
+        if [ -z "$CLIENT_CONFIG_FILE" ] && [ -z "${KIQ_PROBE_CMD_RUNNER:-}" ]; then
+            if [ "$MODE" = "docker-net" ] || [ "$MODE" = "host" ]; then
+                probe_did="$(kiq_get_docker_daemon_id 2>/dev/null || true)"
+                if [ -n "$probe_did" ]; then
+                    def_sec="$(kiq_sec_env_secrets_dir "$probe_did" "$COMPOSE_PROJECT_NAME")"
+                    if [ "$MODE" = "docker-net" ] && [ -f "${def_sec}/clients/kiq-readiness.container.properties" ]; then
+                        CLIENT_CONFIG_FILE="${def_sec}/clients/kiq-readiness.container.properties"
+                    elif [ "$MODE" = "host" ] && [ -f "${def_sec}/clients/kiq-readiness.properties" ]; then
+                        CLIENT_CONFIG_FILE="${def_sec}/clients/kiq-readiness.properties"
+                    fi
+                fi
+            fi
+        fi
+        if [ -z "$CLIENT_CONFIG_FILE" ] || [ ! -f "$CLIENT_CONFIG_FILE" ] || [ ! -r "$CLIENT_CONFIG_FILE" ]; then
+            kiq_log_err "Secure readiness probe (KAFKA_SECURITY_MODE=sasl_ssl, mode=${MODE}) requires a valid --command-config client properties file (refusing PLAINTEXT downgrade)"
+            exit 2
+        fi
+        kiq_sec_assert_permissions "$CLIENT_CONFIG_FILE" "file" || exit 2
+        PROBE_CLIENT_MOUNT_DIR="$(cd "$(dirname "$CLIENT_CONFIG_FILE")" && pwd -P)"
+        PROBE_CONTAINER_CONFIG="/kiq-client-secrets/$(basename "$CLIENT_CONFIG_FILE")"
     fi
 fi
 
@@ -187,9 +235,34 @@ run_kafka_tool() {
     local tool="$1"
     shift
 
+    local cfg_path=""
+    if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+        if [ "$MODE" = "host" ] && [ -n "$CLIENT_CONFIG_FILE" ]; then
+            cfg_path="$CLIENT_CONFIG_FILE"
+        else
+            cfg_path="$PROBE_CONTAINER_CONFIG"
+        fi
+        case "$tool" in
+            kafka-broker-api-versions|kafka-cluster|kafka-topics|kafka-consumer-groups)
+                set -- "$@" --command-config "$cfg_path"
+                ;;
+            kafka-console-producer)
+                set -- "$@" --producer.config "$cfg_path"
+                ;;
+            kafka-console-consumer)
+                set -- "$@" --consumer.config "$cfg_path"
+                ;;
+        esac
+    fi
+
     if [ -n "${KIQ_PROBE_CMD_RUNNER:-}" ]; then
         kiq_run_with_timeout "$step_timeout" "$KIQ_PROBE_CMD_RUNNER" "$tool" "$@"
         return $?
+    fi
+
+    local -a sec_mount=()
+    if [ -n "$PROBE_CLIENT_MOUNT_DIR" ]; then
+        sec_mount=(-v "${PROBE_CLIENT_MOUNT_DIR}:/kiq-client-secrets:ro")
     fi
 
     case "$MODE" in
@@ -201,11 +274,13 @@ run_kafka_tool() {
             net_name="$(kiq_project_network_name)"
             kiq_docker_timeout "$step_timeout" run --rm -i \
                 --network "$net_name" \
+                ${sec_mount[@]+"${sec_mount[@]}"} \
                 "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
                 "$tool" "$@"
             ;;
         external)
             kiq_docker_timeout "$step_timeout" run --rm -i \
+                ${sec_mount[@]+"${sec_mount[@]}"} \
                 "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
                 "$tool" "$@"
             ;;
@@ -217,6 +292,7 @@ run_kafka_tool() {
             elif [ "$(uname -s)" = "Linux" ]; then
                 kiq_docker_timeout "$step_timeout" run --rm -i \
                     --network host \
+                    ${sec_mount[@]+"${sec_mount[@]}"} \
                     "confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION}" \
                     "$tool" "$@"
             else
@@ -238,6 +314,8 @@ establish_expected_cluster_id() {
     local cid_out=""
     if [ -n "${KIQ_PROBE_CMD_RUNNER:-}" ]; then
         cid_out="$(kiq_run_with_timeout "$t" "$KIQ_PROBE_CMD_RUNNER" kafka-cluster cluster-id --bootstrap-server "kafka-1:19092" 2>&1)" || return 1
+    elif [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+        cid_out="$(kiq_compose_timeout "$t" exec -T kafka-1 kafka-cluster cluster-id --bootstrap-server "kafka-1:19092" --command-config /etc/kafka/secrets/broker-admin.properties 2>&1)" || return 1
     else
         cid_out="$(kiq_compose_timeout "$t" exec -T kafka-1 kafka-cluster cluster-id --bootstrap-server "localhost:19092" 2>&1)" || return 1
     fi

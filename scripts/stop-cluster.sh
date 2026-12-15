@@ -32,6 +32,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/lib/runtime.sh"
 # shellcheck source=scripts/lib/kraft-storage.sh
 . "${SCRIPT_DIR}/lib/kraft-storage.sh"
+# shellcheck source=scripts/lib/environment.sh
+. "${SCRIPT_DIR}/lib/environment.sh"
+# shellcheck source=scripts/lib/security.sh
+. "${SCRIPT_DIR}/lib/security.sh"
 
 _STOP_LOCK_RELEASED=false
 on_stop_exit() {
@@ -330,9 +334,14 @@ case "$ACTION" in
         # rejects missing working_dir container labels, and distinguishes absent network from failed inspect)
         kiq_verify_project_identity strict
 
-        # 1b. Pre-mutation persisted KRaft identity record ownership verification (R10):
-        # Reject mismatched checkout, daemon, project, runtime mode, or unreadable/corrupt
-        # identity record BEFORE any container removal or volume deletion occurs!
+        # 1b. Pre-mutation persisted KRaft identity & environment manifest ownership verification (R10, WP03.1):
+        # Reject mismatched checkout, daemon, project, runtime mode, environment relabeling, or
+        # unreadable/corrupt records BEFORE any container removal or volume deletion occurs!
+        purge_daemon_id="$(kiq_get_docker_daemon_id)" || { kiq_log_err "Purge aborted (fail-closed): cannot query Docker daemon identity"; exit 1; }
+        if ! kiq_env_verify_manifest_for_purge "$purge_daemon_id"; then
+            kiq_log_err "Purge aborted (fail-closed): environment manifest ownership check failed before mutation (zero destructive operations performed)"
+            exit 1
+        fi
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
             if ! kiq_kraft_verify_identity_record_ownership; then
                 kiq_log_err "Purge aborted (fail-closed): persisted KRaft identity ownership check failed before mutation (zero destructive operations performed)"
@@ -506,12 +515,22 @@ for name, spec in vols.items():
             exit 1
         fi
 
-        # 7. Remove persisted KRaft identity record ONLY after all verified KRaft volumes are deleted (R08, R10)
-        # Fail closed on daemon ID query error, ownership mismatch, or file removal error!
+        # 7. Remove persisted KRaft identity record & environment manifest ONLY after verified volumes are deleted (R08, R10, WP03.1)
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
             if ! kiq_kraft_remove_identity_record; then
                 kiq_log_err "PARTIAL PURGE FAILURE for project '${COMPOSE_PROJECT_NAME}': removed=${removed_count} volume(s), but persisted KRaft identity record cleanup failed (evidence preserved)"
                 exit 1
+            fi
+        fi
+        if ! kiq_env_remove_manifest "$purge_daemon_id"; then
+            kiq_log_err "PARTIAL PURGE FAILURE for project '${COMPOSE_PROJECT_NAME}': volumes removed, but environment manifest removal failed"
+            exit 1
+        fi
+        # Clean up this exact environment's generated secrets directory (never affects sibling environments)
+        env_sec_dir="$(kiq_sec_env_secrets_dir "$purge_daemon_id" "$COMPOSE_PROJECT_NAME")"
+        if [ -d "$env_sec_dir" ] && [ ! -L "$env_sec_dir" ]; then
+            if kiq_sec_assert_safe_path "$env_sec_dir" "$(kiq_sec_secrets_root)" 2>/dev/null; then
+                rm -rf "$env_sec_dir" 2>/dev/null || kiq_log_warn "Unable to remove secrets directory '${env_sec_dir}'"
             fi
         fi
 

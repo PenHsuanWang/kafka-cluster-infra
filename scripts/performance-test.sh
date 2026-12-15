@@ -17,6 +17,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/security.sh
+. "${SCRIPT_DIR}/lib/security.sh"
 
 BOOTSTRAP_SERVERS="kafka-1:19092,kafka-2:19093,kafka-3:19094"
 TEST_TOPIC="${PERF_TEST_TOPIC:-performance-test-topic}"
@@ -59,11 +61,34 @@ if [ -z "${KIQ_PERF_CMD_RUNNER:-}" ]; then
     kiq_verify_project_identity
 fi
 
+if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ] && [ -z "${KIQ_PERF_CMD_RUNNER:-}" ]; then
+    perf_did="$(kiq_get_docker_daemon_id)"
+    KIQ_ENV_SECRETS_DIR="$(kiq_sec_env_secrets_dir "$perf_did" "$COMPOSE_PROJECT_NAME")"
+    export KIQ_ENV_SECRETS_DIR
+    if ! kiq_sec_validate_environment_security "$KIQ_ENV_SECRETS_DIR" "$perf_did" "$COMPOSE_PROJECT_NAME"; then
+        kiq_log_err "Refusing to run performance test in sasl_ssl mode without verified security material (no PLAINTEXT downgrade)"
+        exit 1
+    fi
+fi
+
 run_kafka_tool() {
     local timeout_sec="$1"
     shift
     local tool="$1"
     shift
+    if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+        case "$tool" in
+            kafka-topics|kafka-configs)
+                set -- "$@" --command-config /etc/kafka/secrets/broker-admin.properties
+                ;;
+            kafka-producer-perf-test)
+                set -- "$@" --producer.config /etc/kafka/secrets/broker-admin.properties
+                ;;
+            kafka-consumer-perf-test)
+                set -- "$@" --consumer.config /etc/kafka/secrets/broker-admin.properties
+                ;;
+        esac
+    fi
     if [ -n "${KIQ_PERF_CMD_RUNNER:-}" ]; then
         kiq_run_with_timeout "$timeout_sec" "$KIQ_PERF_CMD_RUNNER" "$tool" "$@"
     else

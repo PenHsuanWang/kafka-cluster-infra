@@ -23,6 +23,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/security.sh
+. "${SCRIPT_DIR}/lib/security.sh"
 
 BOOTSTRAP_SERVERS="kafka-1:19092,kafka-2:19093,kafka-3:19094"
 VERIFY_ONLY=false
@@ -54,9 +56,26 @@ if [ -z "${KIQ_TOPICS_CMD_RUNNER:-}" ]; then
     kiq_verify_project_identity
 fi
 
+SECURE_CMD_CONFIG_ARGS=()
+if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+    if [ -z "${KIQ_TOPICS_CMD_RUNNER:-}" ]; then
+        topics_did="$(kiq_get_docker_daemon_id)"
+        KIQ_ENV_SECRETS_DIR="$(kiq_sec_env_secrets_dir "$topics_did" "$COMPOSE_PROJECT_NAME")"
+        export KIQ_ENV_SECRETS_DIR
+        if ! kiq_sec_validate_environment_security "$KIQ_ENV_SECRETS_DIR" "$topics_did" "$COMPOSE_PROJECT_NAME"; then
+            kiq_log_err "Refusing to run topic management in sasl_ssl mode without verified security material (no PLAINTEXT downgrade)"
+            exit 1
+        fi
+    fi
+    SECURE_CMD_CONFIG_ARGS=(--command-config /etc/kafka/secrets/broker-admin.properties)
+fi
+
 run_kafka_tool() {
     local tool="$1"
     shift
+    if [ "${#SECURE_CMD_CONFIG_ARGS[@]}" -gt 0 ]; then
+        set -- "$@" ${SECURE_CMD_CONFIG_ARGS[@]+"${SECURE_CMD_CONFIG_ARGS[@]}"}
+    fi
     if [ -n "${KIQ_TOPICS_CMD_RUNNER:-}" ]; then
         kiq_run_with_timeout "$COMMAND_TIMEOUT_SECONDS" "$KIQ_TOPICS_CMD_RUNNER" "$tool" "$@"
     else
