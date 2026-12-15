@@ -136,4 +136,30 @@ if ! printf "cluster_id=%s\nnode_id=%s\n" "$CID" "$NODE_ID" > "$MARKER_FILE" || 
     exit 1
 fi
 
+# Secure KRaft first-time storage bootstrap (WP03.3):
+# When KAFKA_SECURITY_MODE=sasl_ssl on a verified empty volume, generate kafka.properties via
+# Confluent's configure step and invoke `kafka-storage format --add-scram` using pre-salted
+# SCRAM-SHA-512 verifier records from the protected read-only file /etc/kafka/secrets/bootstrap-scram.args
+# (never prints secrets, never formats initialized storage, never opens an anonymous listener).
+if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ] && [ "${1:-}" = "/etc/confluent/docker/run" ]; then
+    SCRAM_FILE="/etc/kafka/secrets/bootstrap-scram.args"
+    if [ ! -f "$SCRAM_FILE" ] || [ ! -r "$SCRAM_FILE" ]; then
+        err "Missing protected SCRAM bootstrap file '${SCRAM_FILE}' for secure KRaft initialization (fail-closed)."
+        exit 1
+    fi
+    if [ -x /etc/confluent/docker/configure ]; then
+        /etc/confluent/docker/configure
+    fi
+    set -- kafka-storage format --cluster-id "$CID" --config /etc/kafka/kafka.properties --ignore-formatted
+    while IFS= read -r scram_spec; do
+        [ -z "$scram_spec" ] && continue
+        set -- "$@" --add-scram "$scram_spec"
+    done < "$SCRAM_FILE"
+    if ! "$@" >/dev/null 2>&1; then
+        err "Secure KRaft 'kafka-storage format --add-scram' failed (secrets redacted)."
+        exit 1
+    fi
+    exec /etc/confluent/docker/run
+fi
+
 exec "$@"
