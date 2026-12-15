@@ -128,11 +128,24 @@ flowchart LR
 
 | Listener | Nodes | Protocol | Mechanism | Client Auth / Hostname Verification | Host Publication |
 |---|---|---|---|---|---|
-| `CONTROLLER` (`9093`) | Controllers `101..103` & Broker->Controller client | `SSL` | Mutual TLS (`CN=kafka-controller-*`, `CN=kiq-broker`, `CN=kiq-controller-admin`) | `ssl.client.auth=required`; `ssl.endpoint.identification.algorithm=HTTPS`; `TLSv1.3,TLSv1.2` | **Never published** |
-| `INTERNAL` (`19092..19094`) | Brokers `1..3` (inter-broker + Docker internal clients) | `SASL_SSL` | `SCRAM-SHA-512` (JAAS file) | Server TLS (`HTTPS` hostname verification) + SCRAM-SHA-512 | **Never published** |
+| `CONTROLLER` (`9093`) | Controllers `101..103` & Broker->Controller client | `SSL` | Mutual TLS (`CN=kafka-controller-1..3`, `CN=kafka-1..3`, `CN=kiq-admin`) mapped via `KAFKA_SSL_PRINCIPAL_MAPPING_RULES` | `ssl.client.auth=required`; `ssl.endpoint.identification.algorithm=HTTPS`; `TLSv1.3,TLSv1.2` | **Never published** |
+| `INTERNAL` (`19092..19094`) | Brokers `1..3` (inter-broker + Docker internal clients) | `SASL_SSL` | `SCRAM-SHA-512` (JAAS file `/etc/kafka/secrets/broker_jaas.conf`) | Server TLS (`HTTPS` hostname verification) + SCRAM-SHA-512 | **Never published** |
 | `EXTERNAL` (`9092..9094` / env ports) | Brokers `1..3` (host & remote clients) | `SASL_SSL` | `SCRAM-SHA-512` | Server TLS (`HTTPS` hostname verification) + SCRAM-SHA-512 | Configurable bind (`127.0.0.1` default) |
 | Unauthenticated JMX (`9999..10001`) | Brokers `1..3` | **Disabled** | `KAFKA_JMX_OPTS=""` & `ports: !override` | Removed from host port bindings in secure mode | **Not published** |
 | Auxiliary (`kafka-ui`, `jmx-exporter`) | Optional | **Excluded by default** | Gated behind Compose profile `secure-auxiliary-optin` | Never required for secure Kafka startup | Opt-in only |
+
+### Canonical TLS Principal Mapping & Communication Paths (R02)
+
+All six KRaft nodes set:
+- `KAFKA_SSL_PRINCIPAL_MAPPING_RULES=RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$/$1/,RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$/$1/,DEFAULT`
+- `KAFKA_SUPER_USERS=User:kafka-controller-1;User:kafka-controller-2;User:kafka-controller-3;User:kafka-1;User:kafka-2;User:kafka-3;User:kiq-broker;User:kiq-admin`
+
+Communication path authentication:
+- **Controller-to-controller (`CONTROLLER:SSL`):** Mutual TLS; each controller presents `/O=KIQ/OU=<project>/CN=kafka-controller-<n>` -> `User:kafka-controller-<n>` (in `super.users`).
+- **Broker-to-controller (`CONTROLLER:SSL`):** Mutual TLS; each broker presents `/O=KIQ/OU=<project>/CN=kafka-<n>` -> `User:kafka-<n>` (in `super.users`).
+- **Controller-to-broker:** In KRaft (Apache Kafka 4.2), brokers pull metadata fetches/snapshots over `CONTROLLER:SSL`; controllers do not open separate push sockets to brokers.
+- **Inter-broker (`INTERNAL:SASL_SSL`):** `SCRAM-SHA-512` via `/etc/kafka/secrets/broker_jaas.conf` (`username="kiq-broker"`) -> `User:kiq-broker` (in `super.users`).
+- **Reserved names:** `scripts/lib/security.sh` enforces `system_principals.admin=kiq-admin` and `system_principals.broker=kiq-broker` and rejects any policy override or application principal colliding with reserved infrastructure identities.
 
 ### Authorization & Principal Separation (`config/security/principals.example.yml`)
 
@@ -166,14 +179,23 @@ All generated or imported secrets live outside Git under `${KIQ_STATE_DIR:-~/.ki
 - `bootstrap/bootstrap-scram.args` — Pre-salted PBKDF2-HMAC-SHA512 verifiers consumed once by `config/kraft/guarded-entrypoint.sh` during initial empty-volume `kafka-storage format --add-scram` so `kiq-admin` and `kiq-broker` exist immediately upon quorum boot.
 - `metadata.json` — Non-secret certificate SHA-256 fingerprints, validity windows, and SAN inventory.
 
-### Pre-Start Validation Contract (`scripts/security-bootstrap.sh --validate`)
+### Pre-Start Validation, Immutability & Offline Maintenance Contract (R04, R07)
 
-Every secure startup validates:
+Every secure startup and `scripts/security-bootstrap.sh --validate` verifies:
 - Canonical path confinement (no symlinks, no `..` traversal) and restrictive `0700`/`0600` permissions.
-- All required node/client secret files exist and are non-empty.
-- X.509 certificate readability, valid trust chain against the environment CA (`openssl verify`), private-key modulus/public-key match, expiry outside `KIQ_TLS_MIN_VALID_DAYS` (default `7`), and required internal + configured `EXTERNAL_KAFKA_<n>_HOST` DNS/IP SANs.
-- External certificate import supported via `scripts/security-bootstrap.sh --import-dir <dir>` with full validation before activation.
-- Certificate replacement supported via `scripts/security-bootstrap.sh --replace-certs` preserving the established CA identity.
+- Mandatory `tls-metadata.json` environment binding (`docker_daemon_id`, `compose_project`) — never skipped if absent.
+- CA certificate `CA:TRUE`, validity window, and CA certificate/private-key correspondence.
+- Exact parsed X.509 SAN token sets (eliminating substring matches such as `kafka-1` matching `kafka-10`), canonical RFC2253 DN-to-principal mapping, and trust-chain validation.
+- Actual PKCS12 keystore and truststore passwords (`keystore_creds`, `key_creds`, `truststore_creds`) and SHA-256 certificate fingerprints matching `${node}.crt` and `ca.crt`.
+- Per-principal isolated client secret directories (`clients/by-principal/<principal>/`) so application containers mount ONLY their own principal's properties and truststore.
+- **CA Immutability & Staged Offline Replacement (`R04`):** Missing `ca.crt`, `ca.key`, or `secrets_dir` on an already-initialized or partially initialized environment fails closed and **never** silently regenerates a new CA or reformats Kafka storage. All mutating `security-bootstrap.sh` operations (`--init`, `--replace-certs`, `--import-dir`) acquire the shared daemon+project lifecycle lock; `--replace-certs` and `--import-dir` require offline maintenance (stopped containers) and stage + validate complete replacement material before atomic swap, preserving prior valid material on any failure. Zero-downtime live rotation is not claimed in PR03.
+
+### Durable Principal Revocation & Exact ACL Reconciliation (R06)
+
+- `scripts/acl-bootstrap.sh` provisions dynamic SCRAM-SHA-512 users via Kafka 4.2 `kafka-configs --add-config-file /dev/stdin` (`SCRAM-SHA-512=[iterations=8192,password=...]`), keeping credentials off process `argv` and redacting error streams.
+- `--revoke-user <principal>` rejects reserved infrastructure principals (`exit 2`), removes SCRAM credentials and all live ACLs fail-closed, and records the revocation in `${SECRETS_DIR}/credentials/principal-state.json` so subsequent `--apply` runs and restarts never recreate revoked users.
+- Explicit re-enrollment requires `--reenroll-user <principal> --confirm-reenroll <principal>`, rotating the principal's credential and re-applying its policy ACLs.
+- `--verify` parses exact 7-field ACL tuples (`principal`, `resourceType`, `name`, `patternType`, `operation`, `host`, `permissionType`), rejecting missing, revoked, or excessive managed permissions while preserving unrelated administrator-owned ACLs.
 
 ### Interrupted Security Bootstrap Recovery (Without Reformatting Cluster Data)
 
@@ -195,11 +217,11 @@ Repository scripts enforce restrictive local filesystem permissions, read-only c
 2. `ENVIRONMENT_FAULT_POLICY` resolves to `allow_authorized`.
 3. Persistent environment manifest exists, parses cleanly, and confirms `environment_name=resilience-lab`, `fault_policy=allow_authorized`, `runtime_mode`, `compose_project`, `repo_root`, and `state=initialized`.
 4. Live Docker daemon ID matches manifest `docker_daemon_id`.
-5. Target Kafka Cluster ID matches manifest `cluster_id`.
-6. Requested `--operation` is in the explicit allowlist (`broker-stop`, `broker-kill`, `controller-stop`, `network-partition`, `disk-fill`, `fault-drill`).
-7. Operator passed explicit `--authorize-lab "<compose_project>:<cluster_id>"` matching both the active project and Cluster ID.
+5. **Independent live Kafka Cluster ID verification (`R01`):** Performs a bounded authenticated `kafka-metadata-quorum describe --status` query directly against the target project's controller quorum and verifies the returned 22-character Cluster ID matches both the persisted manifest and any optional `--expected-cluster-id` assertion (caller arguments can never bypass the live query).
+6. Requested `--operation` is in the explicit allowlist (`broker_stop`, `controller_stop`, `broker_restart`, `controller_restart`, `network_fault`, `disk_pressure`, `qualification_probe`).
+7. Operator passed explicit `--authorize-lab "<compose_project>:<live_cluster_id>"` matching both the active project and live/manifest Cluster ID.
 
-Project-name prefixes alone (or arbitrary `LAB=true` environment variables) never grant admission.
+Project-name prefixes alone (or arbitrary `LAB=true` environment variables) never grant admission. **Point-in-time revalidation policy:** An `ALLOW` output (`ephemeral_decision: true`, `revalidation_required: true`) is **not** a reusable authorization token for indefinite future use; future Phase III scenarios must re-run `environment-admission.sh` immediately before executing each fault.
 
 ---
 
