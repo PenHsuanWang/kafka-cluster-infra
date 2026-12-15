@@ -1,0 +1,209 @@
+# KIQ-PR03 Architecture — Environment Isolation & Security
+
+## 1. Overview
+
+KIQ-PR03 completes **Phase I — Infrastructure Foundation** by extending the KIQ dual-runtime platform with:
+
+1. **First-class independent environments** (`ENVIRONMENT=local-dev|integration|resilience-lab|performance`) with persistent non-secret identity manifests, independent project/network/port/volume/CA/credential ownership, and fail-closed cross-environment collision guards.
+2. **Modern KRaft transport and access security** (`KAFKA_SECURITY_MODE=sasl_ssl`) composed via `docker-compose.kraft.security.yml` on top of the dedicated three-controller, three-broker Confluent Platform `8.2.5` (Apache Kafka `4.2`) runtime.
+3. **Environment-scoped TLS PKI and protected secret lifecycle** (`scripts/lib/security.sh`, `scripts/security-bootstrap.sh`) supporting both locally generated per-environment CAs and explicit externally supplied certificates without silent CA regeneration.
+4. **Declarative SCRAM-SHA-512 principal policy and deny-by-default `StandardAuthorizer` ACL isolation** (`config/security/principals.example.yml`, `scripts/acl-bootstrap.sh`).
+5. **Fail-closed fault-environment admission boundary** (`scripts/environment-admission.sh`) preparing a safe foundation for Phase III fault injection (`KIQ-PR07`–`KIQ-PR09`).
+
+The existing legacy ZooKeeper `7.5.0` runtime (`docker-compose.yml`), its nine persistent volumes, and default `KAFKA_RUNTIME=zookeeper` / `PLAINTEXT` trusted-development behavior remain completely preserved. Legacy mode explicitly rejects unsupported `KAFKA_SECURITY_MODE=sasl_ssl` rather than silently downgrading.
+
+---
+
+## 2. Independent Configuration Axes (WP03.1)
+
+KIQ-PR03 separates four orthogonal configuration axes so environment purpose, architecture, sizing, and security never conflate:
+
+| Axis | Variable | Allowed Values | Notes |
+|---|---|---|---|
+| **Environment Purpose** | `ENVIRONMENT` | *(empty/legacy)*, `local-dev`, `integration`, `resilience-lab`, `performance` | Loads reference preset `config/environments/<ENVIRONMENT>.env` when set. Omitted `ENVIRONMENT` preserves exact PR01/PR02 defaults. |
+| **Runtime Architecture** | `KAFKA_RUNTIME` | `zookeeper`, `kraft` | Omitted defaults to `zookeeper`; named secure environments default to `kraft` unless explicitly overridden (explicit `zookeeper` + `sasl_ssl` fails closed). |
+| **Resource Sizing** | `PROFILE` | `local-dev`, `integration`, `performance`, `legacy-8g` | Independent CPU, memory, and JVM heap budgets from `config/profiles/<PROFILE>.env`. |
+| **Security Posture** | `KAFKA_SECURITY_MODE` | `plaintext`, `sasl_ssl` | `local-dev` defaults to `plaintext`; `integration`, `resilience-lab`, and `performance` default to `sasl_ssl`. |
+| **Fault Admission Policy** | `ENVIRONMENT_FAULT_POLICY` | `deny`, `allow_authorized` | `allow_authorized` is permitted **only** when `ENVIRONMENT=resilience-lab`. |
+
+### Deterministic Configuration Precedence
+
+Resolved identically across all scripts via `scripts/lib/runtime.sh` without shell-executing `.env` files:
+
+1. Explicit shell environment variables (highest)
+2. Explicit `ENV_FILE=<path>`
+3. Named environment preset (`config/environments/<ENVIRONMENT>.env`)
+4. Named resource profile (`config/profiles/<PROFILE>.env`)
+5. Repository root `.env` (non-secret local defaults)
+6. Hardcoded safe fallbacks in `runtime.sh` / Compose definitions (lowest)
+
+---
+
+## 3. Environment Isolation & Reference Allocation Matrix (WP03.2)
+
+Each independent environment owns its own Compose project name, Docker daemon binding, Docker bridge network/subnet, published host port range, Kafka Cluster ID, 6 KRaft persistent volumes (or 9 legacy volumes), non-secret environment manifest, CA/TLS certificates, SCRAM credentials, and ACL policy.
+
+| Reference Environment | Default Runtime | Default Security | Fault Policy | Project Name | Subnet | External Broker Ports | Auxiliary Ports (UI / JMX Exp / JMX) |
+|---|---|---|---|---|---|---|---|
+| *(legacy default / omitted)* | `zookeeper` | `plaintext` | `deny` | `kafka-prod-cluster` | `172.25.0.0/16` | `9092–9094` | `8080` / `5556` / `9999–10001` |
+| `local-dev` | `zookeeper` (or `kraft`) | `plaintext` | `deny` | `kiq-local-dev` | `172.26.0.0/16` | `9092–9094` | `8080` / `5556` / `9999–10001` |
+| `integration` | `kraft` | `sasl_ssl` | `deny` | `kiq-integration` | `172.27.0.0/16` | `19092–19094` | Excluded by default (`18080` / `15556` opt-in; no JMX host ports) |
+| `resilience-lab` | `kraft` | `sasl_ssl` | `allow_authorized` | `kiq-resilience-lab` | `172.28.0.0/16` | `29092–29094` | Excluded by default (`28080` / `25556` opt-in; no JMX host ports) |
+| `performance` | `kraft` | `sasl_ssl` | `deny` | `kiq-performance` | `172.29.0.0/16` | `39092–39094` | Excluded by default (`38080` / `35556` opt-in; no JMX host ports) |
+
+> **Isolation Qualification Note:** Separate Docker networks, ports, volumes, CAs, and credentials provide logical and operational isolation between concurrent environments on a shared Docker daemon. They do **not** provide hardware or kernel-level physical resource isolation (noisy-neighbor CPU/I/O contention remains possible on a shared host). Dedicated VMs remain required for physical failure and host-level fault-injection experiments.
+
+### Persistent Environment Manifest (`scripts/lib/environment.sh`)
+
+Stored outside Git at `${KIQ_STATE_DIR:-~/.kiq}/environments/<docker_daemon_id>/<compose_project>.json` (`0600`, zero secrets):
+
+```json
+{
+  "schema_version": 1,
+  "environment_id": "env-<16-hex>",
+  "environment_name": "integration",
+  "runtime_mode": "kraft",
+  "compose_project": "kiq-integration",
+  "docker_daemon_id": "<verified-daemon-id>",
+  "repo_root": "<canonical-checkout-path>",
+  "cluster_id": "<verified-kafka-cluster-id>",
+  "security_mode": "sasl_ssl",
+  "fault_policy": "deny",
+  "subnet": "172.27.0.0/16",
+  "external_ports": [19092, 19093, 19094],
+  "expected_volumes": [
+    "kiq-integration_kraft-controller-1-metadata",
+    "kiq-integration_kraft-controller-2-metadata",
+    "kiq-integration_kraft-controller-3-metadata",
+    "kiq-integration_kraft-broker-1-data",
+    "kiq-integration_kraft-broker-2-data",
+    "kiq-integration_kraft-broker-3-data"
+  ],
+  "expected_network": "kiq-integration_kafka-network",
+  "state": "initialized"
+}
+```
+
+**Fail-Closed Manifest Rules:**
+- **Anti-Relabeling:** Changing `ENVIRONMENT` (e.g., `integration` -> `resilience-lab`) or `ENVIRONMENT_FAULT_POLICY` (`deny` -> `allow_authorized`) against an existing manifest is rejected before any mutation.
+- **Anti-Downgrade:** Changing `KAFKA_SECURITY_MODE` (`sasl_ssl` -> `plaintext`) or `KAFKA_RUNTIME` against an existing manifest is rejected.
+- **Daemon & Cluster Binding:** Mismatched `docker_daemon_id`, `repo_root`, or `cluster_id` fails closed.
+- **Cross-Environment Collision Detection:** Preparing an environment checks sibling manifests under the same daemon for overlapping project names, overlapping CIDR subnets, colliding published host ports, or overlapping volume names.
+- **Legacy Compatibility:** Existing legacy deployments without a PR03 environment manifest continue working through PR01/PR02 ownership checks without silent manifest adoption.
+
+---
+
+## 4. Secure KRaft Listener, TLS & Authorizer Architecture (WP03.4–WP03.6)
+
+When `KAFKA_RUNTIME=kraft` and `KAFKA_SECURITY_MODE=sasl_ssl`, `scripts/lib/runtime.sh` and `scripts/compose.sh` automatically overlay `docker-compose.kraft.security.yml` on `docker-compose.kraft.yml`.
+
+```mermaid
+flowchart LR
+  subgraph ControlPlane["Dedicated KRaft Controllers (101..103) — CONTROLLER:SSL (mTLS)"]
+    C1["kafka-controller-1:9093<br/>StandardAuthorizer + mTLS"]
+    C2["kafka-controller-2:9093<br/>StandardAuthorizer + mTLS"]
+    C3["kafka-controller-3:9093<br/>StandardAuthorizer + mTLS"]
+    C1 <--> C2
+    C2 <--> C3
+    C1 <--> C3
+  end
+
+  subgraph DataPlane["Dedicated Kafka Brokers (1..3) — SASL_SSL (SCRAM-SHA-512)"]
+    B1["kafka-1 (node 1)<br/>INT :19092 SASL_SSL<br/>EXT :19092..39092 SASL_SSL"]
+    B2["kafka-2 (node 2)<br/>INT :19093 SASL_SSL<br/>EXT :19093..39093 SASL_SSL"]
+    B3["kafka-3 (node 3)<br/>INT :19094 SASL_SSL<br/>EXT :19094..39094 SASL_SSL"]
+  end
+
+  subgraph Clients["Authenticated Clients (No PLAINTEXT, No Unauth JMX)"]
+    Admin["kiq-admin / kiq-operator"]
+    AppA["app-a-producer / app-a-consumer<br/>prefix: app-a.*"]
+    AppB["app-b-producer / app-b-consumer<br/>prefix: app-b.*"]
+  end
+
+  B1 & B2 & B3 -- "mTLS (CN=kiq-broker)" --> ControlPlane
+  Admin & AppA & AppB -- "TLS + SCRAM-SHA-512" --> DataPlane
+```
+
+### Listener Matrix (`sasl_ssl` Mode)
+
+| Listener | Nodes | Protocol | Mechanism | Client Auth / Hostname Verification | Host Publication |
+|---|---|---|---|---|---|
+| `CONTROLLER` (`9093`) | Controllers `101..103` & Broker->Controller client | `SSL` | Mutual TLS (`CN=kafka-controller-*`, `CN=kiq-broker`, `CN=kiq-controller-admin`) | `ssl.client.auth=required`; `ssl.endpoint.identification.algorithm=HTTPS`; `TLSv1.3,TLSv1.2` | **Never published** |
+| `INTERNAL` (`19092..19094`) | Brokers `1..3` (inter-broker + Docker internal clients) | `SASL_SSL` | `SCRAM-SHA-512` (JAAS file) | Server TLS (`HTTPS` hostname verification) + SCRAM-SHA-512 | **Never published** |
+| `EXTERNAL` (`9092..9094` / env ports) | Brokers `1..3` (host & remote clients) | `SASL_SSL` | `SCRAM-SHA-512` | Server TLS (`HTTPS` hostname verification) + SCRAM-SHA-512 | Configurable bind (`127.0.0.1` default) |
+| Unauthenticated JMX (`9999..10001`) | Brokers `1..3` | **Disabled** | `KAFKA_JMX_OPTS=""` & `ports: !override` | Removed from host port bindings in secure mode | **Not published** |
+| Auxiliary (`kafka-ui`, `jmx-exporter`) | Optional | **Excluded by default** | Gated behind Compose profile `secure-auxiliary-optin` | Never required for secure Kafka startup | Opt-in only |
+
+### Authorization & Principal Separation (`config/security/principals.example.yml`)
+
+All six nodes enable `org.apache.kafka.metadata.authorizer.StandardAuthorizer` with `KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND=false` (deny-by-default).
+
+| Category | Principal | Auth Mechanism | `super.users`? | Effective Scope |
+|---|---|---|---|---|
+| Infrastructure Broker | `User:kiq-broker` | SCRAM-SHA-512 + Broker mTLS (`CN=kiq-broker`) | Yes | Inter-broker replication & controller registration |
+| Infrastructure Controller | `User:kafka-controller-1..3`, `User:kiq-controller-admin` | Controller mTLS | Yes | Quorum Raft replication & `kafka-metadata-quorum` administration |
+| Infrastructure Admin | `User:kiq-admin` | SCRAM-SHA-512 (pre-formatted via `--add-scram`) | Yes | SCRAM user provisioning, ACL bootstrap, administrative management |
+| Operator | `User:kiq-operator` | SCRAM-SHA-512 | **No** | Explicitly granted cluster describe/topic admin ACLs |
+| Readiness Probe | `User:kiq-readiness` | SCRAM-SHA-512 | **No** | Scoped strictly to `kiq-readiness-probe-` topic/group prefixes |
+| Monitor | `User:kiq-monitor` | SCRAM-SHA-512 | **No** | Read-only cluster, topic, and group `DESCRIBE` |
+| App A Producer | `User:app-a-producer` | SCRAM-SHA-512 | **No** | `WRITE` + `DESCRIBE` on `app-a.` topics; `WRITE` + `DESCRIBE` on `app-a.tx.` transactional IDs |
+| App A Consumer | `User:app-a-consumer` | SCRAM-SHA-512 | **No** | `READ` + `DESCRIBE` on `app-a.` topics & `app-a.` consumer groups |
+| App B Producer / Consumer | `User:app-b-producer`, `User:app-b-consumer` | SCRAM-SHA-512 | **No** | Strictly isolated to `app-b.` topic/group/tx prefixes |
+
+Policy validation (`scripts/lib/security.sh`) rejects overlapping application namespace prefixes and any attempt to elevate an application principal to `super_user`.
+
+---
+
+## 5. Certificate Lifecycle, Secret Delivery & Recovery (WP03.3 & WP03.7)
+
+### Storage Layout & Permissions
+
+All generated or imported secrets live outside Git under `${KIQ_STATE_DIR:-~/.kiq}/secrets/<docker_daemon_id>/<compose_project>/` with strict `0700` directory permissions and `0600` private key/keystore/credential permissions:
+
+- `ca/ca.crt`, `ca/ca.key` — Environment-unique self-signed CA (never silently regenerated if already present).
+- `nodes/<node>/node.crt`, `node.key`, `keystore.p12`, `truststore.p12`, `keystore_creds`, `key_creds`, `truststore_creds`, `kafka_server_jaas.conf` — Mounted read-only (`/etc/kafka/secrets:ro`) into each container.
+- `clients/{admin,controller-admin,operator,readiness,monitor,app-a-producer,app-a-consumer,app-b-producer,app-b-consumer}.properties` — Ready-to-use `--command-config` / client property files referencing container or host truststore paths.
+- `bootstrap/bootstrap-scram.args` — Pre-salted PBKDF2-HMAC-SHA512 verifiers consumed once by `config/kraft/guarded-entrypoint.sh` during initial empty-volume `kafka-storage format --add-scram` so `kiq-admin` and `kiq-broker` exist immediately upon quorum boot.
+- `metadata.json` — Non-secret certificate SHA-256 fingerprints, validity windows, and SAN inventory.
+
+### Pre-Start Validation Contract (`scripts/security-bootstrap.sh --validate`)
+
+Every secure startup validates:
+- Canonical path confinement (no symlinks, no `..` traversal) and restrictive `0700`/`0600` permissions.
+- All required node/client secret files exist and are non-empty.
+- X.509 certificate readability, valid trust chain against the environment CA (`openssl verify`), private-key modulus/public-key match, expiry outside `KIQ_TLS_MIN_VALID_DAYS` (default `7`), and required internal + configured `EXTERNAL_KAFKA_<n>_HOST` DNS/IP SANs.
+- External certificate import supported via `scripts/security-bootstrap.sh --import-dir <dir>` with full validation before activation.
+- Certificate replacement supported via `scripts/security-bootstrap.sh --replace-certs` preserving the established CA identity.
+
+### Interrupted Security Bootstrap Recovery (Without Reformatting Cluster Data)
+
+If `scripts/security-bootstrap.sh --init` is interrupted mid-generation before `metadata.json` is written:
+- No Kafka data volumes have been formatted yet. Re-running `scripts/security-bootstrap.sh --init` preserves any established `ca.crt`/`ca.key` (never rotating an already-trusted CA silently) and completes missing node artifacts safely.
+- If a node certificate becomes corrupted or approaches expiration on an already-initialized cluster, run `scripts/security-bootstrap.sh --replace-certs` followed by `make restart` — **never** purge or reformat the cluster's KRaft metadata/data volumes.
+
+### Secret Threat Boundary
+
+Repository scripts enforce restrictive local filesystem permissions, read-only container secret mounts, no inline secrets in Compose YAML or `git`, and diagnostic output redaction (`kiq_sec_redact_stream`). **Threat boundary statement:** Host `root` users and users with direct Docker daemon administrator privileges are outside this boundary and can inspect container memory, host filesystem state, or daemon volumes directly. Production deployments should supply externally managed PKI and secret stores.
+
+---
+
+## 6. Fail-Closed Lab Admission Boundary (WP03.9)
+
+`scripts/environment-admission.sh` establishes the fail-closed admission gate for future Phase III fault-injection scenarios (`KIQ-PR07`–`KIQ-PR09`). Every request defaults to `DENY` (`exit 1`) unless **all** checks succeed:
+
+1. `ENVIRONMENT` resolves to `resilience-lab`.
+2. `ENVIRONMENT_FAULT_POLICY` resolves to `allow_authorized`.
+3. Persistent environment manifest exists, parses cleanly, and confirms `environment_name=resilience-lab`, `fault_policy=allow_authorized`, `runtime_mode`, `compose_project`, `repo_root`, and `state=initialized`.
+4. Live Docker daemon ID matches manifest `docker_daemon_id`.
+5. Target Kafka Cluster ID matches manifest `cluster_id`.
+6. Requested `--operation` is in the explicit allowlist (`broker-stop`, `broker-kill`, `controller-stop`, `network-partition`, `disk-fill`, `fault-drill`).
+7. Operator passed explicit `--authorize-lab "<compose_project>:<cluster_id>"` matching both the active project and Cluster ID.
+
+Project-name prefixes alone (or arbitrary `LAB=true` environment variables) never grant admission.
+
+---
+
+## 7. Supported Operator Contract & Deferred Scope
+
+- **Single Authoritative Operator:** Retains PR02's single-authoritative-operator contract and local daemon+project exclusive lifecycle lock (`scripts/lib/kraft-storage.sh`). Multi-operator distributed coordination across independent workstations remains explicitly unsupported in PR03.
+- **Deferred to Subsequent Phases:** Prometheus/Grafana/Alertmanager observability (`KIQ-PR04`), administrator toolkit (`KIQ-PR05`), continuous workload & data-integrity engine (`KIQ-PR06`), fault-injection scenarios (`KIQ-PR07`–`KIQ-PR09`), performance qualification (`KIQ-PR10`), and DR runbooks (`KIQ-PR11`–`KIQ-PR12`).
