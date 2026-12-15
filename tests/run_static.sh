@@ -41,6 +41,8 @@ SHELL_SCRIPTS=(
     config/kraft/guarded-entrypoint.sh
     scripts/lib/runtime.sh
     scripts/lib/kraft-storage.sh
+    scripts/lib/environment.sh
+    scripts/lib/security.sh
     scripts/compose.sh
     scripts/preflight.sh
     scripts/start-cluster.sh
@@ -49,6 +51,9 @@ SHELL_SCRIPTS=(
     scripts/create-topics.sh
     scripts/readiness-probe.sh
     scripts/performance-test.sh
+    scripts/security-bootstrap.sh
+    scripts/acl-bootstrap.sh
+    scripts/environment-admission.sh
     stress-test/run_stress_test.sh
     tests/run_static.sh
     tests/unit/run_unit_tests.sh
@@ -57,8 +62,11 @@ SHELL_SCRIPTS=(
     tests/unit/run_kraft_unit_tests.sh
     tests/unit/run_kraft_review_fix_tests.sh
     tests/unit/run_kraft_review_fix02_tests.sh
+    tests/unit/run_pr03_unit_tests.sh
     tests/integration/run_integration_tests.sh
     tests/integration/run_kraft_integration_tests.sh
+    tests/integration/run_pr03_isolation_tests.sh
+    tests/integration/run_pr03_security_tests.sh
 )
 
 SYNTAX_ERR=0
@@ -111,20 +119,25 @@ if [ "$PATTERN_ERR" -eq 0 ]; then
     record_pass "T0.4 Confirmed baseline Bash/CLI anti-patterns absent from scripts/"
 fi
 
-# 5. Effective Compose validation for BOTH legacy ZooKeeper and modern KRaft modes
-if KAFKA_RUNTIME=zookeeper ./scripts/compose.sh config --quiet && KAFKA_RUNTIME=kraft ./scripts/compose.sh config --quiet; then
-    record_pass "T0.5 Effective docker-compose.yml (zookeeper) and docker-compose.kraft.yml (kraft) validated"
+# 5. Effective Compose validation (legacy zookeeper + plaintext kraft + secure kraft environments)
+if KAFKA_RUNTIME=zookeeper ./scripts/compose.sh config --quiet && \
+   KAFKA_RUNTIME=kraft ./scripts/compose.sh config --quiet && \
+   ENVIRONMENT=integration ./scripts/compose.sh config --quiet && \
+   ENVIRONMENT=resilience-lab ./scripts/compose.sh config --quiet; then
+    record_pass "T0.5 Effective docker-compose.yml (zookeeper), docker-compose.kraft.yml (kraft), and docker-compose.kraft.security.yml (sasl_ssl) validated"
 else
-    record_fail "T0.5 Effective Compose validation failed for zookeeper or kraft mode"
+    record_fail "T0.5 Effective Compose validation failed for zookeeper, kraft, or secure kraft mode"
 fi
 
-# 6. Legacy preservation & KRaft hygiene guard
+# 6. Legacy preservation, Compose hygiene, & secret-leak guard
 if git diff --quiet origin/master -- docker-compose.yml 2>/dev/null && \
-   ! grep -Eq '^[[:space:]]*container_name:' docker-compose.kraft.yml && \
-   ! grep -q 'MkU3OEVBNTcwNTJENDM2Qk' docker-compose.kraft.yml; then
-    record_pass "T0.6 Scope/hygiene guard: legacy docker-compose.yml preserved; KRaft has no fixed container_name or example Cluster ID"
+   ! grep -Eq '^[[:space:]]*container_name:' docker-compose.yml docker-compose.kraft.yml docker-compose.kraft.security.yml && \
+   ! grep -q 'MkU3OEVBNTcwNTJENDM2Qk' docker-compose.kraft.yml docker-compose.kraft.security.yml && \
+   ! git ls-files | grep -Eq '\.(key|p12|jks|srl)$|_creds$|jaas.*\.conf$' && \
+   ! git grep -q 'BEGIN [A-Z0-9 ]*PRIVATE KEY' -- ':!scripts/lib/security.sh' ':!tests/unit/run_pr03_unit_tests.sh' ':!tests/configuration/test_pr03_effective_config.py' 2>/dev/null; then
+    record_pass "T0.6 Scope & secret hygiene guard passed (legacy compose untouched, no fixed container_name, zero tracked keys/keystores)"
 else
-    record_fail "T0.6 Scope/hygiene guard failed (docker-compose.yml changed, or fixed container_name/example Cluster ID found in docker-compose.kraft.yml)"
+    record_fail "T0.6 Scope or secret hygiene guard failed"
 fi
 
 # 7. ShellCheck (if installed; record honestly as BLOCKED/NOT_RUN if unavailable)
