@@ -40,7 +40,8 @@ services:
       KAFKA_SSL_PROTOCOL: TLSv1.3
       KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
-      KAFKA_SUPER_USERS: User:CN=kafka-controller-1;User:CN=kafka-controller-2;User:CN=kafka-controller-3;User:CN=kafka-1;User:CN=kafka-2;User:CN=kafka-3;User:CN=kiq-admin;User:kiq-broker;User:kiq-admin
+      KAFKA_SSL_PRINCIPAL_MAPPING_RULES: "RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,DEFAULT"
+      KAFKA_SUPER_USERS: User:kafka-controller-1;User:kafka-controller-2;User:kafka-controller-3;User:kafka-1;User:kafka-2;User:kafka-3;User:kiq-broker;User:kiq-admin
     volumes:
       - ${KIQ_ENV_SECRETS_DIR:?KIQ_ENV_SECRETS_DIR must be prepared by security-bootstrap.sh}/nodes/kafka-controller-1:/etc/kafka/secrets:ro
     healthcheck:
@@ -70,7 +71,8 @@ services:
       KAFKA_SSL_PROTOCOL: TLSv1.3
       KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
-      KAFKA_SUPER_USERS: User:CN=kafka-controller-1;User:CN=kafka-controller-2;User:CN=kafka-controller-3;User:CN=kafka-1;User:CN=kafka-2;User:CN=kafka-3;User:CN=kiq-admin;User:kiq-broker;User:kiq-admin
+      KAFKA_SSL_PRINCIPAL_MAPPING_RULES: "RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,DEFAULT"
+      KAFKA_SUPER_USERS: User:kafka-controller-1;User:kafka-controller-2;User:kafka-controller-3;User:kafka-1;User:kafka-2;User:kafka-3;User:kiq-broker;User:kiq-admin
     volumes:
       - ${KIQ_ENV_SECRETS_DIR:?KIQ_ENV_SECRETS_DIR must be prepared by security-bootstrap.sh}/nodes/kafka-controller-2:/etc/kafka/secrets:ro
     healthcheck:
@@ -100,7 +102,8 @@ services:
       KAFKA_SSL_PROTOCOL: TLSv1.3
       KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
-      KAFKA_SUPER_USERS: User:CN=kafka-controller-1;User:CN=kafka-controller-2;User:CN=kafka-controller-3;User:CN=kafka-1;User:CN=kafka-2;User:CN=kafka-3;User:CN=kiq-admin;User:kiq-broker;User:kiq-admin
+      KAFKA_SSL_PRINCIPAL_MAPPING_RULES: "RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,DEFAULT"
+      KAFKA_SUPER_USERS: User:kafka-controller-1;User:kafka-controller-2;User:kafka-controller-3;User:kafka-1;User:kafka-2;User:kafka-3;User:kiq-broker;User:kiq-admin
     volumes:
       - ${KIQ_ENV_SECRETS_DIR:?KIQ_ENV_SECRETS_DIR must be prepared by security-bootstrap.sh}/nodes/kafka-controller-3:/etc/kafka/secrets:ro
     healthcheck:
@@ -136,7 +139,8 @@ services:
       KAFKA_SSL_PROTOCOL: TLSv1.3
       KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
-      KAFKA_SUPER_USERS: User:CN=kafka-controller-1;User:CN=kafka-controller-2;User:CN=kafka-controller-3;User:CN=kafka-1;User:CN=kafka-2;User:CN=kafka-3;User:CN=kiq-admin;User:kiq-broker;User:kiq-admin
+      KAFKA_SSL_PRINCIPAL_MAPPING_RULES: "RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,DEFAULT"
+      KAFKA_SUPER_USERS: User:kafka-controller-1;User:kafka-controller-2;User:kafka-controller-3;User:kafka-1;User:kafka-2;User:kafka-3;User:kiq-broker;User:kiq-admin
       KAFKA_JMX_OPTS: ""
       KAFKA_JMX_PORT: ""
     volumes:
@@ -174,7 +178,8 @@ services:
       KAFKA_SSL_PROTOCOL: TLSv1.3
       KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
-      KAFKA_SUPER_USERS: User:CN=kafka-controller-1;User:CN=kafka-controller-2;User:CN=kafka-controller-3;User:CN=kafka-1;User:CN=kafka-2;User:CN=kafka-3;User:CN=kiq-admin;User:kiq-broker;User:kiq-admin
+      KAFKA_SSL_PRINCIPAL_MAPPING_RULES: "RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,DEFAULT"
+      KAFKA_SUPER_USERS: User:kafka-controller-1;User:kafka-controller-2;User:kafka-controller-3;User:kafka-1;User:kafka-2;User:kafka-3;User:kiq-broker;User:kiq-admin
       KAFKA_JMX_OPTS: ""
       KAFKA_JMX_PORT: ""
     volumes:
@@ -212,7 +217,8 @@ services:
       KAFKA_SSL_PROTOCOL: TLSv1.3
       KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
       KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: 'false'
-      KAFKA_SUPER_USERS: User:CN=kafka-controller-1;User:CN=kafka-controller-2;User:CN=kafka-controller-3;User:CN=kafka-1;User:CN=kafka-2;User:CN=kafka-3;User:CN=kiq-admin;User:kiq-broker;User:kiq-admin
+      KAFKA_SSL_PRINCIPAL_MAPPING_RULES: "RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$$/$$1/,DEFAULT"
+      KAFKA_SUPER_USERS: User:kafka-controller-1;User:kafka-controller-2;User:kafka-controller-3;User:kafka-1;User:kafka-2;User:kafka-3;User:kiq-broker;User:kiq-admin
       KAFKA_JMX_OPTS: ""
       KAFKA_JMX_PORT: ""
     volumes:

@@ -229,11 +229,25 @@ class Pr03EffectiveConfigTests(unittest.TestCase):
             )
 
     def test_ec12_application_principals_not_super_users(self) -> None:
-        """EC12: Application and readiness principals are never listed in KAFKA_SUPER_USERS."""
+        """EC12: Canonical SSL principal mapping and infrastructure-only KAFKA_SUPER_USERS on all 6 nodes."""
         cfg = render_effective_config({"ENVIRONMENT": "integration"})
+        expected_super_users = (
+            "User:kafka-controller-1;User:kafka-controller-2;User:kafka-controller-3;"
+            "User:kafka-1;User:kafka-2;User:kafka-3;User:kiq-broker;User:kiq-admin"
+        )
+        expected_mapping = (
+            "RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$/$1/,"
+            "RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$/$1/,DEFAULT"
+        )
         for node in ALL_KRAFT_NODES:
-            su = cfg["services"][node]["environment"]["KAFKA_SUPER_USERS"]
-            for forbidden in ("app-a", "app-b", "kiq-readiness", "kiq-monitor"):
+            env = cfg["services"][node]["environment"]
+            su = env["KAFKA_SUPER_USERS"]
+            self.assertEqual(su, expected_super_users)
+            # Docker Compose `config --format json` re-escapes literal `$` as `$$`
+            # so rendered output remains re-parseable; container runtime receives single `$`.
+            rendered_mapping = env["KAFKA_SSL_PRINCIPAL_MAPPING_RULES"].replace("$$", "$")
+            self.assertEqual(rendered_mapping, expected_mapping)
+            for forbidden in ("app-a", "app-b", "kiq-readiness", "kiq-monitor", "User:CN="):
                 self.assertNotIn(forbidden, su)
 
     def test_ec13_secret_references_file_based_and_no_plaintext_passwords(self) -> None:
