@@ -660,7 +660,22 @@ if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
     if ! command -v openssl >/dev/null 2>&1; then
         record_check "security_boundary" "FATAL" "KAFKA_SECURITY_MODE=sasl_ssl requires 'openssl' for TLS certificate lifecycle validation"
     else
-        record_check "security_boundary" "PASS" "Secure KRaft mode active (CONTROLLER:SSL mTLS, INTERNAL/EXTERNAL:SASL_SSL SCRAM-SHA-512, StandardAuthorizer deny-by-default; bind=${KAFKA_EXTERNAL_BIND_ADDRESS})"
+        sec_check_ok=true
+        if [ -n "${DAEMON_UUID:-}" ]; then
+            pf_sec_dir="$(kiq_sec_env_secrets_dir "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME")"
+            if [ -e "$pf_sec_dir" ] || [ -L "$pf_sec_dir" ]; then
+                if ! pf_sec_err="$(kiq_sec_validate_environment_security "$pf_sec_dir" "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME" 2>&1)"; then
+                    record_check "security_material" "FATAL" "Existing environment security material failed validation: $(printf "%s" "$pf_sec_err" | head -n 1)"
+                    sec_check_ok=false
+                fi
+            elif kiq_sec_is_environment_initialized "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME"; then
+                record_check "security_material" "FATAL" "Initialized secure environment '${COMPOSE_PROJECT_NAME}' is missing security material at '${pf_sec_dir}' (refusing silent CA regeneration)"
+                sec_check_ok=false
+            fi
+        fi
+        if [ "$sec_check_ok" = "true" ]; then
+            record_check "security_boundary" "PASS" "Secure KRaft mode active (CONTROLLER:SSL mTLS, INTERNAL/EXTERNAL:SASL_SSL SCRAM-SHA-512, StandardAuthorizer deny-by-default; bind=${KAFKA_EXTERNAL_BIND_ADDRESS})"
+        fi
     fi
 elif [ "$KAFKA_EXTERNAL_BIND_ADDRESS" != "127.0.0.1" ] || [ "$LOCAL_ADMIN_BIND_ADDRESS" != "127.0.0.1" ]; then
     record_check "security_boundary" "WARNING" "Non-loopback bind configured (external=${KAFKA_EXTERNAL_BIND_ADDRESS}, admin=${LOCAL_ADMIN_BIND_ADDRESS}). PLAINTEXT is unencrypted/unauthenticated; restrict to trusted private networks only."

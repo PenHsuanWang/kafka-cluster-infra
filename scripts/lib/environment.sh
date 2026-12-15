@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# KIQ-PR03 Environment Identity & Manifest Management (WP03.1, WP03.2)
+# KIQ-PR03 Environment Identity & Manifest Management
+# (WP03.1, WP03.2 + FIX01 R03)
 #
 # Persists authoritative non-secret environment identity outside Git under:
 #   ${KIQ_STATE_DIR:-$HOME/.kiq}/environments/<daemon_id>/<project>.json
@@ -9,11 +10,17 @@
 #   - ZERO secrets ever persisted in environment manifests.
 #   - Rejects relabeling an existing environment (e.g., integration -> resilience-lab)
 #     via shell overrides.
-#   - Rejects silently downgrading an established sasl_ssl environment to plaintext.
-#   - Rejects foreign daemon_id, foreign repo_root, foreign runtime_mode, or
-#     conflicting Kafka Cluster ID.
-#   - Detects cross-environment network/port allocation collisions across active
-#     manifests on the same Docker daemon.
+#   - Rejects silently downgrading an established sasl_ssl environment to plaintext
+#     or accessing a secure environment via insecure lifecycle operations.
+#   - Rejects silent adoption of pre-existing unnamed/unmanaged Docker projects
+#     (containers, volumes, networks, or KRaft identity records) into a new
+#     environment manifest.
+#   - Compares environment manifest Cluster ID against authoritative persisted
+#     KRaft identity records BEFORE any startup mutation.
+#   - Validates manifest resource inventories (network_name, volume_keys, subnet,
+#     published_ports) and valid state transitions (initializing -> initialized).
+#   - Fails closed on malformed, unreadable, or symlinked sibling manifests during
+#     cross-environment subnet/port collision detection.
 #   - Preserves safe compatibility for legacy deployments lacking an environment
 #     manifest (never silently adopts or reassigns legacy ownership).
 # ==============================================================================
@@ -36,10 +43,11 @@ kiq_env_manifest_file() {
 }
 
 # Validate an existing environment manifest against active runtime configuration.
-# Rejects: malformed JSON, unreadable/non-regular file, foreign daemon_id,
-# foreign project, foreign repo_root, foreign runtime_mode, environment_name
-# relabeling, security_mode downgrade/mismatch, fault_policy mismatch, or
-# Cluster ID mismatch (EU06, EU07, EU08).
+# Rejects: malformed JSON, unreadable/non-regular/symlinked file, invalid state,
+# foreign daemon_id, foreign project, foreign repo_root, foreign runtime_mode,
+# environment_name relabeling, security_mode downgrade/mismatch, fault_policy
+# mismatch, resource inventory mismatch (network_name, volume_keys, subnet),
+# or Cluster ID mismatch (EU06, EU07, EU08, R03).
 kiq_env_validate_manifest() {
     local manifest_file="$1"
     local daemon_id="$2"
@@ -55,13 +63,15 @@ kiq_env_validate_manifest() {
     fi
 
     local env_label="${ENVIRONMENT:-default}"
+    local exp_net=""
+    exp_net="$(kiq_project_network_name)"
     python3 -c '
 import json, sys
 
 (
     path, exp_daemon, exp_proj, exp_root, exp_rt,
-    exp_env, exp_sec, exp_fp, exp_cid
-) = sys.argv[1:10]
+    exp_env, exp_sec, exp_fp, exp_cid, exp_net, exp_vol_keys_s, exp_subnet
+) = sys.argv[1:13]
 
 try:
     with open(path) as f:
@@ -79,6 +89,11 @@ for req in ("environment_id", "environment_name", "runtime_mode", "compose_proje
     if not isinstance(d.get(req), str) or not d.get(req).strip():
         print(f"environment manifest missing required field {req!r} ({path})", file=sys.stderr)
         sys.exit(1)
+
+state = d["state"]
+if state not in ("initializing", "initialized"):
+    print(f"invalid environment manifest state {state!r} ({path})", file=sys.stderr)
+    sys.exit(1)
 
 found_did = d["docker_daemon_id"]
 if found_did != exp_daemon:
@@ -115,16 +130,43 @@ if exp_env and exp_env != "default" and exp_fp and rec_fp != exp_fp:
     print(f"Fault policy mismatch/relabeling rejected: manifest has {rec_fp!r}, requested {exp_fp!r}", file=sys.stderr)
     sys.exit(1)
 
+# R03: Validate resource inventories (network_name, volume_keys, published_ports, subnet)
+rec_net = d.get("network_name")
+if not isinstance(rec_net, str) or rec_net != exp_net:
+    print(f"Network ownership mismatch in environment manifest: expected {exp_net!r}, found {rec_net!r}", file=sys.stderr)
+    sys.exit(1)
+
+rec_vkeys = d.get("volume_keys")
+exp_vkeys = sorted(exp_vol_keys_s.split())
+if not isinstance(rec_vkeys, list) or sorted(str(v) for v in rec_vkeys) != exp_vkeys:
+    print(f"Volume inventory mismatch in environment manifest: expected {exp_vkeys}, found {rec_vkeys}", file=sys.stderr)
+    sys.exit(1)
+
+rec_ports = d.get("published_ports")
+if not isinstance(rec_ports, list) or not all(isinstance(p, int) and 1 <= p <= 65535 for p in rec_ports):
+    print(f"Invalid published_ports inventory in environment manifest: {rec_ports!r}", file=sys.stderr)
+    sys.exit(1)
+
+rec_subnet = d.get("subnet")
+if not isinstance(rec_subnet, str) or not rec_subnet.strip():
+    print(f"Missing subnet in environment manifest ({path})", file=sys.stderr)
+    sys.exit(1)
+if exp_subnet and rec_subnet != exp_subnet:
+    print(f"Subnet mismatch in environment manifest: manifest has {rec_subnet!r}, requested {exp_subnet!r}", file=sys.stderr)
+    sys.exit(1)
+
 rec_cid = d.get("cluster_id") or ""
 if exp_cid and rec_cid and rec_cid != exp_cid:
     print(f"Foreign Cluster ID rejected: manifest expects {rec_cid!r}, observed/requested {exp_cid!r}", file=sys.stderr)
     sys.exit(1)
 ' "$manifest_file" "$daemon_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT" "$KAFKA_RUNTIME" \
-  "$env_label" "$KAFKA_SECURITY_MODE" "$ENVIRONMENT_FAULT_POLICY" "$expected_cluster_id"
+  "$env_label" "$KAFKA_SECURITY_MODE" "$ENVIRONMENT_FAULT_POLICY" "$expected_cluster_id" \
+  "$exp_net" "$KIQ_EXPECTED_VOLUME_KEYS" "${SUBNET:-}"
 }
 
-# Check for cross-environment subnet or published port collisions across active
-# environment manifests on the same Docker daemon (EU09, EU11, EU12).
+# Check for cross-environment subnet or published port collisions across ALL sibling
+# environment manifests on the same Docker daemon (EU09, EU11, EU12, R03).
+# Fails closed if ANY sibling manifest is symlinked, unreadable, or malformed!
 kiq_env_check_cross_env_collisions() {
     local daemon_id="$1"
     local current_project="$2"
@@ -143,35 +185,195 @@ kiq_env_check_cross_env_collisions() {
 import glob, ipaddress, json, os, sys
 
 env_dir, cur_proj, cur_subnet, cur_ports_str = sys.argv[1:5]
-cur_net = ipaddress.ip_network(cur_subnet, strict=False)
+try:
+    cur_net = ipaddress.ip_network(cur_subnet, strict=False)
+except ValueError as exc:
+    print(f"Invalid active SUBNET {cur_subnet!r}: {exc}", file=sys.stderr)
+    sys.exit(1)
 cur_ports = set(int(p) for p in cur_ports_str.split() if p.isdigit())
 
 for path in sorted(glob.glob(os.path.join(env_dir, "*.json"))):
+    if os.path.islink(path) or not os.path.isfile(path):
+        print(f"Malformed or symlinked sibling environment manifest rejected (fail-closed): {path}", file=sys.stderr)
+        sys.exit(1)
     try:
         with open(path) as f:
             d = json.load(f)
-    except Exception:
+    except Exception as exc:
+        print(f"Malformed or unreadable sibling environment manifest rejected (fail-closed): {path}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(d, dict) or d.get("schema_version") != 1:
+        print(f"Malformed sibling environment manifest schema rejected (fail-closed): {path}", file=sys.stderr)
+        sys.exit(1)
+    other_proj = d.get("compose_project")
+    if not isinstance(other_proj, str) or not other_proj.strip():
+        print(f"Sibling environment manifest missing compose_project (fail-closed): {path}", file=sys.stderr)
+        sys.exit(1)
+    if other_proj == cur_proj:
         continue
-    if not isinstance(d, dict):
-        continue
-    other_proj = d.get("compose_project") or ""
-    if not other_proj or other_proj == cur_proj:
-        continue
-    other_subnet = d.get("subnet") or ""
-    if other_subnet:
-        try:
-            other_net = ipaddress.ip_network(other_subnet, strict=False)
-            if cur_net.overlaps(other_net):
-                print(f"Cross-environment subnet overlap: {cur_proj} ({cur_subnet}) overlaps {other_proj} ({other_subnet})", file=sys.stderr)
-                sys.exit(1)
-        except ValueError:
-            pass
-    other_ports = set(int(p) for p in (d.get("published_ports") or []) if isinstance(p, int) or str(p).isdigit())
+    other_subnet = d.get("subnet")
+    if not isinstance(other_subnet, str) or not other_subnet.strip():
+        print(f"Sibling environment manifest {other_proj!r} missing subnet (fail-closed): {path}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        other_net = ipaddress.ip_network(other_subnet, strict=False)
+    except ValueError as exc:
+        print(f"Sibling environment manifest {other_proj!r} has invalid subnet {other_subnet!r} (fail-closed): {exc}", file=sys.stderr)
+        sys.exit(1)
+    if cur_net.overlaps(other_net):
+        print(f"Cross-environment subnet overlap: {cur_proj} ({cur_subnet}) overlaps {other_proj} ({other_subnet})", file=sys.stderr)
+        sys.exit(1)
+    raw_other_ports = d.get("published_ports")
+    if not isinstance(raw_other_ports, list):
+        print(f"Sibling environment manifest {other_proj!r} has invalid published_ports (fail-closed): {path}", file=sys.stderr)
+        sys.exit(1)
+    other_ports = set()
+    for p in raw_other_ports:
+        if isinstance(p, int) and 1 <= p <= 65535:
+            other_ports.add(p)
+        else:
+            print(f"Sibling environment manifest {other_proj!r} has malformed port {p!r} (fail-closed): {path}", file=sys.stderr)
+            sys.exit(1)
     overlap = sorted(cur_ports.intersection(other_ports))
     if overlap:
         print(f"Cross-environment published port conflict: {cur_proj} collides with {other_proj} on port(s) {overlap}", file=sys.stderr)
         sys.exit(1)
 ' "$env_dir" "$current_project" "$SUBNET" "$my_ports"
+}
+
+# R03: Reject silent adoption of an existing unnamed Docker project into a new
+# environment manifest. Queries containers, volumes, network, and KRaft persisted
+# identity record fail-closed BEFORE creating a new environment manifest.
+kiq_env_reject_unmanaged_adoption() {
+    local daemon_id="$1"
+    local project="$COMPOSE_PROJECT_NAME"
+    local net_name
+    net_name="$(kiq_project_network_name)"
+
+    # 1. Existing KRaft persisted identity record without an environment manifest
+    if type kiq_kraft_identity_file >/dev/null 2>&1; then
+        local kraft_id_file
+        kraft_id_file="$(kiq_kraft_identity_file "$daemon_id" "$project")"
+        if [ -e "$kraft_id_file" ] || [ -L "$kraft_id_file" ]; then
+            kiq_log_err "Silent adoption rejected (fail-closed): existing KRaft identity record '${kraft_id_file}' found for project '${project}' without an environment manifest"
+            return 1
+        fi
+    fi
+
+    # 2. Existing containers for this project
+    local c_rows=""
+    if ! c_rows="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps -a \
+        --filter "label=com.docker.compose.project=${project}" \
+        --format '{{.ID}}' 2>&1)"; then
+        kiq_log_err "Silent adoption check aborted (fail-closed): unable to enumerate containers for project '${project}': ${c_rows}"
+        return 1
+    fi
+    if [ -n "$c_rows" ]; then
+        kiq_log_err "Silent adoption rejected (fail-closed): existing container(s) found for project '${project}' without an environment manifest"
+        return 1
+    fi
+
+    # 3. Existing volumes for this project
+    local v_rows=""
+    if ! v_rows="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume ls \
+        --filter "label=com.docker.compose.project=${project}" \
+        --format '{{.Name}}' 2>&1)"; then
+        kiq_log_err "Silent adoption check aborted (fail-closed): unable to enumerate volumes for project '${project}': ${v_rows}"
+        return 1
+    fi
+    if [ -n "$v_rows" ]; then
+        kiq_log_err "Silent adoption rejected (fail-closed): existing volume(s) found for project '${project}' without an environment manifest"
+        return 1
+    fi
+
+    # 4. Existing project network
+    local n_rows=""
+    if ! n_rows="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" network ls \
+        --filter "name=^${net_name}$" \
+        --format '{{.Name}}' 2>&1)"; then
+        kiq_log_err "Silent adoption check aborted (fail-closed): unable to enumerate network '${net_name}': ${n_rows}"
+        return 1
+    fi
+    if printf "%s\n" "$n_rows" | grep -qx "$net_name"; then
+        kiq_log_err "Silent adoption rejected (fail-closed): existing network '${net_name}' found for project '${project}' without an environment manifest"
+        return 1
+    fi
+
+    return 0
+}
+
+# R03: Cross-check environment manifest Cluster ID against authoritative persisted
+# KRaft identity record BEFORE any startup or security mutation.
+kiq_env_verify_kraft_identity_consistency() {
+    local daemon_id="$1"
+    local require_if_initialized="${2:-false}"
+    local manifest_file
+    manifest_file="$(kiq_env_manifest_file "$daemon_id" "$COMPOSE_PROJECT_NAME")"
+    if [ ! -f "$manifest_file" ]; then
+        return 0
+    fi
+    if ! type kiq_kraft_identity_file >/dev/null 2>&1; then
+        return 0
+    fi
+    local kraft_id_file
+    kraft_id_file="$(kiq_kraft_identity_file "$daemon_id" "$COMPOSE_PROJECT_NAME")"
+    if [ ! -e "$kraft_id_file" ] && [ ! -L "$kraft_id_file" ]; then
+        if [ "$require_if_initialized" != "true" ]; then
+            return 0
+        fi
+        # If manifest claims initialized with a cluster_id during full lifecycle startup, KRaft identity cannot be missing
+        python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+cid = d.get("cluster_id")
+if d.get("runtime_mode") == "kraft" and d.get("state") == "initialized" and cid:
+    print(f"KRaft identity consistency failed: manifest is initialized (cluster_id={cid}) but KRaft identity record is missing ({sys.argv[2]})", file=sys.stderr)
+    sys.exit(1)
+' "$manifest_file" "$kraft_id_file"
+        return $?
+    fi
+    if [ -L "$kraft_id_file" ] || [ ! -f "$kraft_id_file" ] || [ ! -r "$kraft_id_file" ]; then
+        kiq_log_err "KRaft identity record is unreadable or symlinked: ${kraft_id_file}"
+        return 1
+    fi
+    python3 -c '
+import json, sys
+m_path, k_path, exp_daemon, exp_proj, exp_root = sys.argv[1:6]
+try:
+    with open(m_path) as f:
+        m = json.load(f)
+    with open(k_path) as f:
+        k = json.load(f)
+except Exception as exc:
+    print(f"Failed to read manifest/KRaft identity for consistency check: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(k, dict) or k.get("runtime_mode") != "kraft":
+    print(f"Invalid KRaft identity record ({k_path})", file=sys.stderr)
+    sys.exit(1)
+if k.get("docker_daemon_id") != exp_daemon or k.get("project") != exp_proj or k.get("repo_root") != exp_root:
+    print(f"KRaft identity ownership mismatch against manifest ({k_path})", file=sys.stderr)
+    sys.exit(1)
+m_cid = (m.get("cluster_id") or "").strip()
+k_cid = (k.get("cluster_id") or "").strip()
+if m_cid and k_cid and m_cid != k_cid:
+    print(f"Foreign Cluster ID rejected before startup: manifest cluster_id={m_cid!r} != KRaft identity cluster_id={k_cid!r}", file=sys.stderr)
+    sys.exit(1)
+' "$manifest_file" "$kraft_id_file" "$daemon_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT"
+}
+
+# Validate existing environment manifest if present (used by stop/restart/down/purge
+# so an established secure environment can NEVER be accessed via insecure operations, R03).
+kiq_env_enforce_existing_manifest_if_present() {
+    local daemon_id="$1"
+    local expected_cluster_id="${2:-}"
+    local manifest_file
+    manifest_file="$(kiq_env_manifest_file "$daemon_id" "$COMPOSE_PROJECT_NAME")"
+    if [ ! -e "$manifest_file" ] && [ ! -L "$manifest_file" ]; then
+        return 0
+    fi
+    kiq_env_validate_manifest "$manifest_file" "$daemon_id" "$expected_cluster_id"
 }
 
 # Create or verify the persistent environment manifest (under active lifecycle lock).
@@ -180,21 +382,29 @@ for path in sorted(glob.glob(os.path.join(env_dir, "*.json"))):
 kiq_env_prepare_manifest() {
     local daemon_id="$1"
     local expected_cluster_id="${2:-}"
+    local check_adoption="${3:-false}"
     local manifest_file
     manifest_file="$(kiq_env_manifest_file "$daemon_id" "$COMPOSE_PROJECT_NAME")"
     KIQ_ENV_MANIFEST_FILE="$manifest_file"
     export KIQ_ENV_MANIFEST_FILE
 
     # If a manifest already exists for this (daemon, project), ALWAYS validate it
-    # even if ENVIRONMENT was omitted (prevents relabeling or silent security downgrade!)
+    # AND revalidate cross-environment collisions + KRaft identity consistency!
     if [ -e "$manifest_file" ] || [ -L "$manifest_file" ]; then
         kiq_env_validate_manifest "$manifest_file" "$daemon_id" "$expected_cluster_id" || return 1
+        kiq_env_check_cross_env_collisions "$daemon_id" "$COMPOSE_PROJECT_NAME" || return 1
+        kiq_env_verify_kraft_identity_consistency "$daemon_id" "$check_adoption" || return 1
         return 0
     fi
 
     # Legacy compatibility: if no named ENVIRONMENT and plaintext mode, do not force manifest creation
     if [ -z "${ENVIRONMENT:-}" ] && [ "${KAFKA_SECURITY_MODE:-plaintext}" = "plaintext" ]; then
         return 0
+    fi
+
+    # R03: Reject silent adoption of pre-existing unnamed Docker resources when creating a new manifest
+    if [ "$check_adoption" = "true" ]; then
+        kiq_env_reject_unmanaged_adoption "$daemon_id" || return 1
     fi
 
     # Verify no cross-environment subnet/port conflict with sibling environments on same daemon
@@ -265,6 +475,7 @@ except OSError as exc:
 }
 
 # Update environment manifest with verified Cluster ID and initialized state
+# Validates allowed state transitions (initializing -> initializing|initialized, initialized -> initialized).
 kiq_env_finalize_manifest() {
     local daemon_id="$1"
     local cluster_id="$2"
@@ -278,11 +489,21 @@ kiq_env_finalize_manifest() {
     python3 -c '
 import json, os, sys, time
 path, cid, new_state = sys.argv[1:4]
+if new_state not in ("initializing", "initialized"):
+    print(f"Invalid target manifest state: {new_state!r}", file=sys.stderr)
+    sys.exit(1)
 with open(path) as f:
     d = json.load(f)
+cur_state = d.get("state")
+if cur_state == "initialized" and new_state != "initialized":
+    print(f"Invalid state transition: {cur_state!r} -> {new_state!r}", file=sys.stderr)
+    sys.exit(1)
 existing_cid = d.get("cluster_id")
 if existing_cid and cid and existing_cid != cid:
     print(f"Cannot overwrite established Cluster ID {existing_cid} with {cid}", file=sys.stderr)
+    sys.exit(1)
+if new_state == "initialized" and not (cid or existing_cid):
+    print("Cannot mark environment manifest initialized without verified cluster_id", file=sys.stderr)
     sys.exit(1)
 if cid:
     d["cluster_id"] = cid

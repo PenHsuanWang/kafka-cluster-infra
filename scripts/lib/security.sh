@@ -1,30 +1,37 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # KIQ-PR03 TLS Certificate, Secret Management & Redaction Library
-# (WP03.3, WP03.5, WP03.7)
+# (WP03.3, WP03.5, WP03.7 + FIX01 R02, R04, R07)
 #
 # Responsibilities:
 #   - Resolve daemon+project-scoped protected secrets directory outside Git.
 #   - Reject path traversal, symlinks, missing secrets, and world-readable perms.
+#   - Enforce canonical infrastructure principal contract (R02): full X.509 DN
+#     mapping rules match KAFKA_SUPER_USERS, and reserved infrastructure names
+#     cannot collide with application principals or be arbitrarily overridden.
 #   - Generate environment-scoped CA + per-node TLS certs & PKCS12 stores via
-#     OpenSSL (never silently regenerates an established CA).
-#   - Validate existing certificates (valid X.509, expiry >= min days, CA chain,
-#     key-cert public-key match, DNS & IP SAN match, environment binding).
-#   - Generate pre-salted SCRAM-SHA-512 verifiers (PBKDF2-HMAC-SHA512) and
-#     protected per-node / per-client properties files (0600 perms).
-#   - Validate declarative principal/namespace policies (reject collisions or
-#     application super-user escalation).
+#     OpenSSL with strict CA immutability (R04): never silently regenerates a
+#     missing CA for an initialized or partially initialized environment, and
+#     stages/validates replacements atomically before swapping.
+#   - Validate existing certificates and PKCS12 keystores/truststores (R07):
+#     exact SAN matching (no substring matches), CA cert/key correspondence,
+#     mandatory tls-metadata.json environment binding, PKCS12 password &
+#     fingerprint verification, and per-principal isolated client secret dirs.
 #   - Redact diagnostic outputs before writing logs or reports.
+#   - Fail-closed ownership verification and cleanup propagation during purge.
 #
 # Trust boundary note: Protected files enforce least-privilege filesystem
-# discipline on the host, but host root and Docker daemon administrators
-# remain trusted entities.
+# discipline on the host (0700 dirs, 0600 files), but host root and Docker
+# daemon administrators remain trusted entities.
 # ==============================================================================
 
 if [ -n "${_KIQ_SECURITY_SH_LOADED:-}" ]; then
     return 0 2>/dev/null || exit 0
 fi
 _KIQ_SECURITY_SH_LOADED=1
+
+# Canonical Kafka 4.2 SslPrincipalMapper rule matching docker-compose.kraft.security.yml (R02)
+KIQ_SSL_PRINCIPAL_MAPPING_RULES='RULE:^CN=([a-zA-Z0-9._-]+)(,.*)?$/$1/,RULE:^.*,CN=([a-zA-Z0-9._-]+)(,.*)?$/$1/,DEFAULT'
 
 kiq_sec_secrets_root() {
     if [ -n "${KIQ_SECRETS_ROOT:-}" ]; then
@@ -43,7 +50,7 @@ kiq_sec_env_secrets_dir() {
     printf "%s/%s/%s\n" "$(kiq_sec_secrets_root)" "$safe_daemon" "$project"
 }
 
-# Reject path traversal ('..') and symlinks on any path component within a root (EU22)
+# Reject path traversal ('..') and symlinks on any path component within a root (EU22, R04, R07)
 kiq_sec_assert_safe_path() {
     local target="$1"
     local expected_root="${2:-}"
@@ -53,7 +60,6 @@ target, root = sys.argv[1], sys.argv[2]
 if not target or ".." in target.split(os.sep):
     print(f"Unsafe path traversal rejected: {target}", file=sys.stderr)
     sys.exit(1)
-# Walk existing components and reject symlinks at target or beneath root
 if os.path.islink(target):
     print(f"Symlink secret path rejected (fail-closed): {target}", file=sys.stderr)
     sys.exit(1)
@@ -63,7 +69,6 @@ if root:
     if real_target != real_root and not real_target.startswith(real_root + os.sep):
         print(f"Path escape outside secrets root rejected: {target} (root={root})", file=sys.stderr)
         sys.exit(1)
-    # Also check intermediate components from root to target for symlinks
     rel = os.path.relpath(target, root)
     cur = root
     for comp in rel.split(os.sep):
@@ -97,6 +102,9 @@ if kind == "dir" and not stat.S_ISDIR(st.st_mode):
 if kind == "file" and not stat.S_ISREG(st.st_mode):
     print(f"Expected regular file for secret path: {path}", file=sys.stderr)
     sys.exit(1)
+if kind == "file" and st.st_size == 0:
+    print(f"Required secret file is empty: {path}", file=sys.stderr)
+    sys.exit(1)
 # Reject world-readable/writable/executable (o+rwx) or group-writable (g+w)
 if (mode & 0o027) != 0:
     print(f"Unsafe permissions {oct(mode)} on secret {kind} {path} (expected 0700 for dir or 0600/0640 for file)", file=sys.stderr)
@@ -129,9 +137,35 @@ sys.stdout.write(text)
 '
 }
 
-# Parse and validate declarative principals/namespace YAML policy (stdlib Python, zero third-party deps) (EU24).
-# Prints canonical JSON to stdout on success; returns nonzero on any invalid identifier,
-# prefix collision, or super-user escalation.
+# Evaluate Kafka 4.2 SslPrincipalMapper rules against an RFC2253 X.500 subject DN (R02).
+# Mirrors org.apache.kafka.common.security.ssl.SslPrincipalMapper behavior.
+kiq_sec_map_ssl_principal() {
+    local dn="$1"
+    python3 -c '
+import re, sys
+dn = sys.argv[1].strip()
+if dn.startswith("subject="):
+    dn = dn[len("subject="):].strip()
+rules = [
+    (r"^CN=([a-zA-Z0-9._-]+)(?:,.*)?$", r"\1"),
+    (r"^.*,CN=([a-zA-Z0-9._-]+)(?:,.*)?$", r"\1"),
+]
+for pat, repl in rules:
+    m = re.match(pat, dn)
+    if m:
+        print(m.group(1))
+        sys.exit(0)
+print(dn)
+' "$dn"
+}
+
+# Parse and validate declarative principals/namespace YAML policy (EU24, R02).
+# Enforces canonical reserved infrastructure principals:
+#   - system_principals.admin MUST be 'kiq-admin' and broker MUST be 'kiq-broker'
+#     (matching docker-compose.kraft.security.yml KAFKA_SUPER_USERS).
+#   - No operator/readiness/monitor or application principal may collide with
+#     reserved infrastructure names (kafka-controller-1..3, kafka-1..3, kiq-broker, kiq-admin).
+#   - Application principals NEVER receive super-user status.
 kiq_sec_parse_principals_policy() {
     local policy_file="$1"
     if [ ! -f "$policy_file" ] || [ ! -r "$policy_file" ]; then
@@ -194,6 +228,12 @@ if str(sv) != "1":
 id_re = re.compile(r"^[a-z0-9][a-z0-9._-]{1,48}$")
 prefix_re = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}[.-]$")
 
+reserved_infra_nodes = {
+    "kafka-controller-1", "kafka-controller-2", "kafka-controller-3",
+    "kafka-1", "kafka-2", "kafka-3",
+}
+reserved_infra_all = reserved_infra_nodes | {"kiq-broker", "kiq-admin"}
+
 required_sys = ("admin", "broker", "operator", "readiness", "monitor")
 seen_principals = set()
 sys_principals = data["system_principals"]
@@ -206,6 +246,21 @@ for role in required_sys:
         print(f"Duplicate system principal {p!r}", file=sys.stderr)
         sys.exit(1)
     seen_principals.add(p)
+
+# R02: Enforce canonical infrastructure super-user identities
+if sys_principals["admin"] != "kiq-admin":
+    bad_admin = sys_principals["admin"]
+    print(f"Unsupported infrastructure principal override: system_principals.admin must be \x27kiq-admin\x27 (got {bad_admin!r})", file=sys.stderr)
+    sys.exit(1)
+if sys_principals["broker"] != "kiq-broker":
+    bad_broker = sys_principals["broker"]
+    print(f"Unsupported infrastructure principal override: system_principals.broker must be \x27kiq-broker\x27 (got {bad_broker!r})", file=sys.stderr)
+    sys.exit(1)
+for non_super_role in ("operator", "readiness", "monitor"):
+    p = sys_principals[non_super_role]
+    if p in reserved_infra_all:
+        print(f"Role {non_super_role!r} collides with reserved infrastructure principal {p!r}", file=sys.stderr)
+        sys.exit(1)
 
 rs = data["readiness_scope"]
 for rk in ("topic_prefix", "consumer_group_prefix"):
@@ -235,6 +290,9 @@ for app_name, cfg in apps.items():
     for p in (prod, cons):
         if not id_re.match(p):
             print(f"Invalid application principal {p!r} for {app_name!r}", file=sys.stderr)
+            sys.exit(1)
+        if p in reserved_infra_all:
+            print(f"Application principal {p!r} collides with reserved privileged infrastructure principal", file=sys.stderr)
             sys.exit(1)
         if p in seen_principals:
             print(f"Principal collision detected: {p!r}", file=sys.stderr)
@@ -290,50 +348,84 @@ print(",".join(entries))
 ' "$service" "$external_host"
 }
 
-# Generate environment-scoped CA, per-node certs + PKCS12 keystores/truststores,
-# SCRAM-SHA-512 passwords, salted bootstrap-scram.args, JAAS files, and client
-# properties strictly under secrets_dir (mode 0700 dirs, 0600 files).
-# NEVER silently regenerates an established CA unless replace_certs=true (EU19).
-kiq_sec_generate_environment_material() {
-    local secrets_dir="$1"
-    local daemon_id="$2"
-    local project="$3"
-    local replace_certs="${4:-false}"
-    local policy_json="$5"
+# Validate CA certificate + CA private key correspondence, CA:TRUE, and minimum lifetime (R04, R07)
+kiq_sec_validate_ca_pair() {
+    local ca_crt="$1"
+    local ca_key="$2"
+    local min_valid_secs=$(( ${KIQ_TLS_MIN_VALID_DAYS:-14} * 86400 ))
 
-    if ! command -v openssl >/dev/null 2>&1; then
-        kiq_log_err "OpenSSL binary not found; cannot generate TLS certificates"
+    if [ ! -f "$ca_crt" ] || [ -L "$ca_crt" ] || [ ! -f "$ca_key" ] || [ -L "$ca_key" ]; then
+        kiq_log_err "CA certificate or private key is missing or symlinked (${ca_crt}, ${ca_key})"
         return 1
     fi
-
-    kiq_sec_assert_safe_path "$secrets_dir" "$(kiq_sec_secrets_root)" || return 1
-
-    # Protect established CA from silent regeneration on normal restart/re-init (EU19)
-    if [ -f "${secrets_dir}/ca/ca.crt" ] && [ -f "${secrets_dir}/ca/ca.key" ] && [ "$replace_certs" != "true" ]; then
-        kiq_sec_validate_environment_security "$secrets_dir" "$daemon_id" "$project" || return 1
-        return 0
+    if ! openssl x509 -in "$ca_crt" -noout >/dev/null 2>&1; then
+        kiq_log_err "Invalid CA certificate X.509 format: ${ca_crt}"
+        return 1
     fi
+    if ! openssl x509 -in "$ca_crt" -checkend "$min_valid_secs" -noout >/dev/null 2>&1; then
+        kiq_log_err "CA certificate is expired or expires within ${KIQ_TLS_MIN_VALID_DAYS:-14} days: ${ca_crt}"
+        return 1
+    fi
+    local bc_text=""
+    bc_text="$(openssl x509 -in "$ca_crt" -noout -ext basicConstraints 2>/dev/null || true)"
+    if ! printf "%s" "$bc_text" | grep -q "CA:TRUE"; then
+        kiq_log_err "CA certificate lacks basicConstraints CA:TRUE: ${ca_crt}"
+        return 1
+    fi
+    local ca_crt_pub="" ca_key_pub=""
+    ca_crt_pub="$(openssl x509 -in "$ca_crt" -pubkey -noout 2>/dev/null || true)"
+    ca_key_pub="$(openssl pkey -in "$ca_key" -pubout 2>/dev/null || true)"
+    if [ -z "$ca_crt_pub" ] || [ -z "$ca_key_pub" ] || [ "$ca_crt_pub" != "$ca_key_pub" ]; then
+        kiq_log_err "CA certificate and CA private key do not match (${ca_crt} vs ${ca_key})"
+        return 1
+    fi
+    return 0
+}
+
+# R04: Determine whether an environment already has initialized/established Kafka storage
+# or identity records (so missing CA/secrets can NEVER trigger silent CA regeneration!).
+kiq_sec_is_environment_initialized() {
+    local daemon_id="$1"
+    local project="$2"
+    local base="${KIQ_STATE_DIR:-${HOME}/.kiq}"
+    local env_manifest="${base}/environments/${daemon_id}/${project}.json"
+    local kraft_id="${base}/identities/${daemon_id}/${project}.json"
+
+    python3 -c '
+import json, os, sys
+env_m, kraft_i = sys.argv[1:3]
+for path in (env_m, kraft_i):
+    if not os.path.exists(path):
+        continue
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except Exception:
+        # Unreadable/corrupt identity record must be treated conservatively as initialized (fail-closed)
+        sys.exit(0)
+    if isinstance(d, dict):
+        if d.get("state") == "initialized" or d.get("initialized") is True:
+            sys.exit(0)
+        if isinstance(d.get("cluster_id"), str) and d.get("cluster_id").strip():
+            sys.exit(0)
+sys.exit(1)
+' "$env_manifest" "$kraft_id"
+}
+
+# Internal helper: build all node certs, PKCS12 stores, JAAS, client properties,
+# isolated per-principal client dirs, and tls-metadata.json into target_dir
+# assuming target_dir/ca/ca.crt and target_dir/ca/ca.key are already present & valid.
+_kiq_sec_build_nodes_into_dir() {
+    local target_dir="$1"
+    local daemon_id="$2"
+    local project="$3"
+    local policy_json="$4"
 
     umask 077
-    mkdir -p -m 0700 "${secrets_dir}/ca" "${secrets_dir}/nodes" "${secrets_dir}/clients" "${secrets_dir}/credentials"
+    mkdir -p -m 0700 "${target_dir}/ca" "${target_dir}/nodes" "${target_dir}/clients" "${target_dir}/clients/by-principal" "${target_dir}/credentials"
 
-    # Generate CA only if absent (even --replace-certs preserves established CA unless CA itself is absent)
-    if [ ! -f "${secrets_dir}/ca/ca.crt" ] || [ ! -f "${secrets_dir}/ca/ca.key" ]; then
-        if ! openssl req -x509 -newkey rsa:2048 -nodes \
-            -keyout "${secrets_dir}/ca/ca.key" \
-            -out "${secrets_dir}/ca/ca.crt" \
-            -days "${KIQ_TLS_CERT_DAYS:-365}" \
-            -subj "/CN=kiq-ca-${project}/O=KIQ/OU=${ENVIRONMENT:-custom}" \
-            -addext "basicConstraints=critical,CA:TRUE" \
-            -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1; then
-            kiq_log_err "Failed to generate environment CA certificate"
-            return 1
-        fi
-        chmod 600 "${secrets_dir}/ca/ca.key" "${secrets_dir}/ca/ca.crt"
-    fi
-
-    # Generate or reuse stable store passwords and principal SCRAM passwords (never overwrite existing passwords!)
-    local creds_json_file="${secrets_dir}/credentials/principals.secret.json"
+    # Generate or reuse stable store passwords and principal SCRAM passwords (never overwrite existing!)
+    local creds_json_file="${target_dir}/credentials/principals.secret.json"
     python3 -c '
 import base64, hashlib, json, os, secrets, sys
 
@@ -377,8 +469,7 @@ with os.fdopen(fd, "w") as f:
 os.replace(tmp, creds_path)
 ' "$creds_json_file" "$policy_json" || return 1
 
-    # Read store password via file (avoid exposing on ps argv where possible via -passout file:...)
-    local store_pass_file="${secrets_dir}/credentials/store.pass"
+    local store_pass_file="${target_dir}/credentials/store.pass"
     python3 -c '
 import json, os, sys
 with open(sys.argv[1]) as f:
@@ -388,24 +479,23 @@ with os.fdopen(fd, "w") as out:
     out.write(pw + "\n")
 ' "$creds_json_file" "$store_pass_file" || return 1
 
-    # Generate shared truststore (PKCS12 containing ONLY CA cert; uses OpenSSL pkcs12 or keytool)
-    local truststore_p12="${secrets_dir}/clients/truststore.p12"
+    # Generate shared truststore (PKCS12 containing ONLY CA cert)
+    local truststore_p12="${target_dir}/clients/truststore.p12"
     rm -f "$truststore_p12"
     if command -v keytool >/dev/null 2>&1; then
         local spw
         spw="$(cat "$store_pass_file")"
         if ! printf "%s\n%s\n" "$spw" "$spw" | keytool -importcert -noprompt \
             -alias kiq-ca \
-            -file "${secrets_dir}/ca/ca.crt" \
+            -file "${target_dir}/ca/ca.crt" \
             -keystore "$truststore_p12" \
             -storetype PKCS12 >/dev/null 2>&1; then
             kiq_log_err "Failed to build PKCS12 truststore with keytool"
             return 1
         fi
     else
-        # OpenSSL fallback PKCS12 truststore (CA cert only, nokeys)
         if ! openssl pkcs12 -export -nokeys -cacerts \
-            -in "${secrets_dir}/ca/ca.crt" \
+            -in "${target_dir}/ca/ca.crt" \
             -out "$truststore_p12" \
             -name "kiq-ca" \
             -passout "file:${store_pass_file}" >/dev/null 2>&1; then
@@ -415,7 +505,7 @@ with os.fdopen(fd, "w") as out:
     fi
     chmod 600 "$truststore_p12"
 
-    # Generate per-node certs, PKCS12 keystores, credential files, JAAS, and bootstrap-scram.args
+    # Generate per-node certs, PKCS12 keystores, credential files (subject DN: O=KIQ, OU=<project>, CN=<node>)
     local node_specs="
 kafka-controller-1:
 kafka-controller-2:
@@ -429,7 +519,7 @@ kiq-admin:
     for spec in $node_specs; do
         node="${spec%%:*}"
         ext_host="${spec#*:}"
-        node_dir="${secrets_dir}/nodes/${node}"
+        node_dir="${target_dir}/nodes/${node}"
         mkdir -p -m 0700 "$node_dir"
         san_line="$(_kiq_sec_build_san_line "$node" "$ext_host")"
         ext_cfg="${node_dir}/ext.cnf"
@@ -442,14 +532,14 @@ EOF
         if ! openssl req -newkey rsa:2048 -nodes \
             -keyout "${node_dir}/${node}.key" \
             -out "${node_dir}/${node}.csr" \
-            -subj "/CN=${node}/O=KIQ/OU=${project}" >/dev/null 2>&1; then
+            -subj "/O=KIQ/OU=${project}/CN=${node}" >/dev/null 2>&1; then
             kiq_log_err "Failed to generate CSR for '${node}'"
             return 1
         fi
         if ! openssl x509 -req \
             -in "${node_dir}/${node}.csr" \
-            -CA "${secrets_dir}/ca/ca.crt" \
-            -CAkey "${secrets_dir}/ca/ca.key" \
+            -CA "${target_dir}/ca/ca.crt" \
+            -CAkey "${target_dir}/ca/ca.key" \
             -CAcreateserial \
             -out "${node_dir}/${node}.crt" \
             -days "${KIQ_TLS_CERT_DAYS:-365}" \
@@ -460,7 +550,7 @@ EOF
         if ! openssl pkcs12 -export \
             -in "${node_dir}/${node}.crt" \
             -inkey "${node_dir}/${node}.key" \
-            -certfile "${secrets_dir}/ca/ca.crt" \
+            -certfile "${target_dir}/ca/ca.crt" \
             -name "$node" \
             -out "${node_dir}/kafka.keystore.p12" \
             -passout "file:${store_pass_file}" >/dev/null 2>&1; then
@@ -478,9 +568,9 @@ EOF
     done
 
     # Generate per-node JAAS, controller-admin.properties, broker-admin.properties,
-    # pre-salted bootstrap-scram.args, and client properties files (mode 0600)
+    # pre-salted bootstrap-scram.args, and isolated per-principal client directories (R07)
     python3 -c '
-import json, os, sys
+import json, os, shutil, sys
 
 secrets_dir, creds_path, policy_str = sys.argv[1:4]
 with open(creds_path) as f:
@@ -499,7 +589,7 @@ def write_secret(path, content):
     with os.fdopen(fd, "w") as f:
         f.write(content)
 
-# Pre-salted SCRAM-SHA-512 bootstrap records (no plaintext passwords!)
+# Pre-salted SCRAM-SHA-512 bootstrap records for kafka-storage format --add-scram
 scram_lines = []
 for u in (broker_u, admin_u):
     rec = principals[u]
@@ -562,20 +652,39 @@ for brk in ("kafka-1", "kafka-2", "kafka-3"):
     write_secret(os.path.join(nd, "readiness-client.properties"), readiness_props)
     write_secret(os.path.join(nd, "bootstrap-scram.args"), scram_content)
 
-# Host/external client properties for every defined principal
+# Host & per-principal isolated container client directories (R07: never share all credentials with one client!)
 clients_dir = os.path.join(secrets_dir, "clients")
 host_ts = os.path.join(clients_dir, "truststore.p12")
+by_principal_root = os.path.join(clients_dir, "by-principal")
+os.makedirs(by_principal_root, mode=0o700, exist_ok=True)
 for u, rec in principals.items():
     write_secret(os.path.join(clients_dir, f"{u}.properties"), sasl_client_props(u, rec["password"], host_ts))
-    # Also container-mount variant using /kiq-client-secrets/truststore.p12
     write_secret(os.path.join(clients_dir, f"{u}.container.properties"), sasl_client_props(u, rec["password"], "/kiq-client-secrets/truststore.p12"))
-' "$secrets_dir" "$creds_json_file" "$policy_json" || return 1
+    p_dir = os.path.join(by_principal_root, u)
+    os.makedirs(p_dir, mode=0o700, exist_ok=True)
+    os.chmod(p_dir, 0o700)
+    p_ts = os.path.join(p_dir, "truststore.p12")
+    shutil.copy2(host_ts, p_ts)
+    os.chmod(p_ts, 0o600)
+    write_secret(os.path.join(p_dir, f"{u}.properties"), sasl_client_props(u, rec["password"], p_ts))
+    write_secret(os.path.join(p_dir, "client.properties"), sasl_client_props(u, rec["password"], "/kiq-client-secrets/truststore.p12"))
+' "$target_dir" "$creds_json_file" "$policy_json" || return 1
 
-    # Record non-secret tls-metadata.json (fingerprints, subjects, SANs, expiration — ZERO secrets!)
+    # Record non-secret tls-metadata.json (fingerprints, RFC2253 subjects, mapped principals, expiration — ZERO secrets!)
     python3 -c '
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 
 secrets_dir, daemon_id, proj, env_name = sys.argv[1:5]
+
+def map_dn(dn):
+    dn = dn.strip()
+    if dn.startswith("subject="):
+        dn = dn[len("subject="):].strip()
+    for pat in (r"^CN=([a-zA-Z0-9._-]+)(?:,.*)?$", r"^.*,CN=([a-zA-Z0-9._-]+)(?:,.*)?$"):
+        m = re.match(pat, dn)
+        if m:
+            return m.group(1)
+    return dn
 
 def cert_info(cert_path):
     fp = subprocess.check_output(
@@ -587,10 +696,15 @@ def cert_info(cert_path):
         text=True,
     ).strip().split("=", 1)[-1]
     subj = subprocess.check_output(
-        ["openssl", "x509", "-in", cert_path, "-noout", "-subject"],
+        ["openssl", "x509", "-in", cert_path, "-noout", "-subject", "-nameopt", "RFC2253"],
         text=True,
     ).strip()
-    return {"sha256_fingerprint": fp, "not_after": end_s, "subject": subj}
+    return {
+        "sha256_fingerprint": fp,
+        "not_after": end_s,
+        "subject_rfc2253": subj,
+        "mapped_principal": map_dn(subj),
+    }
 
 meta = {
     "schema_version": 1,
@@ -609,13 +723,237 @@ fd = os.open(meta_path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(meta, f, indent=2, sort_keys=True)
     f.write("\n")
-' "$secrets_dir" "$daemon_id" "$project" "${ENVIRONMENT:-custom}" || return 1
+' "$target_dir" "$daemon_id" "$project" "${ENVIRONMENT:-custom}" || return 1
 
     return 0
 }
 
-# Fail-closed validation of all TLS certificates, keys, trust chains, SANs, expiry,
-# permissions, symlink hygiene, and environment binding (EU15-EU22).
+# Atomically swap validated staging directory into live secrets_dir, preserving
+# previous valid material on any failure (R04).
+_kiq_sec_atomic_swap_staged_dir() {
+    local staging_dir="$1"
+    local live_dir="$2"
+    local backup_dir="${live_dir}.prev.$$"
+    rm -rf "$backup_dir"
+
+    if [ -e "$live_dir" ]; then
+        if ! mv "$live_dir" "$backup_dir"; then
+            kiq_log_err "Failed to move existing security material to backup '${backup_dir}'; aborting swap"
+            rm -rf "$staging_dir"
+            return 1
+        fi
+        if ! mv "$staging_dir" "$live_dir"; then
+            kiq_log_err "Failed to activate staged security material; restoring previous valid material"
+            mv "$backup_dir" "$live_dir" 2>/dev/null || true
+            rm -rf "$staging_dir"
+            return 1
+        fi
+        rm -rf "$backup_dir"
+    else
+        mkdir -p -m 0700 "$(dirname "$live_dir")"
+        if ! mv "$staging_dir" "$live_dir"; then
+            kiq_log_err "Failed to activate staged security material at '${live_dir}'"
+            rm -rf "$staging_dir"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Generate environment-scoped CA, per-node certs + PKCS12 stores, SCRAM secrets,
+# JAAS, and client properties strictly under secrets_dir (0700 dirs, 0600 files).
+# R04 guarantees:
+#   - NEVER silently regenerates a missing CA or missing secrets directory for
+#     an already-initialized environment (fails closed instead).
+#   - NEVER silently regenerates when partial/ambiguous CA material exists.
+#   - On replace_certs=true: requires existing valid CA pair, stages and validates
+#     all replacement material in a temporary directory BEFORE swapping, and
+#     preserves previous valid material if replacement fails.
+kiq_sec_generate_environment_material() {
+    local secrets_dir="$1"
+    local daemon_id="$2"
+    local project="$3"
+    local replace_certs="${4:-false}"
+    local policy_json="$5"
+
+    if ! command -v openssl >/dev/null 2>&1; then
+        kiq_log_err "OpenSSL binary not found; cannot generate TLS certificates"
+        return 1
+    fi
+
+    kiq_sec_assert_safe_path "$secrets_dir" "$(kiq_sec_secrets_root)" || return 1
+
+    local is_initialized=false
+    if kiq_sec_is_environment_initialized "$daemon_id" "$project"; then
+        is_initialized=true
+    fi
+
+    local has_ca_crt=false has_ca_key=false
+    [ -f "${secrets_dir}/ca/ca.crt" ] && [ ! -L "${secrets_dir}/ca/ca.crt" ] && has_ca_crt=true
+    [ -f "${secrets_dir}/ca/ca.key" ] && [ ! -L "${secrets_dir}/ca/ca.key" ] && has_ca_key=true
+
+    if [ "$replace_certs" != "true" ]; then
+        # R04: Already-initialized environment MUST NEVER regenerate missing CA/secrets!
+        if [ "$is_initialized" = "true" ]; then
+            if [ ! -d "$secrets_dir" ] || [ "$has_ca_crt" != "true" ] || [ "$has_ca_key" != "true" ]; then
+                kiq_log_err "Refusing silent CA/security regeneration for already-initialized environment '${project}': required security material is missing under '${secrets_dir}'. Restore backed-up CA/secrets or run explicit offline certificate recovery without reformatting Kafka storage."
+                return 1
+            fi
+            kiq_sec_validate_environment_security "$secrets_dir" "$daemon_id" "$project" || return 1
+            return 0
+        fi
+
+        # Existing complete CA pair on non-initialized env: reuse & validate (EU19)
+        if [ "$has_ca_crt" = "true" ] && [ "$has_ca_key" = "true" ]; then
+            kiq_sec_validate_environment_security "$secrets_dir" "$daemon_id" "$project" || return 1
+            return 0
+        fi
+
+        # R04: Reject partially missing / ambiguous CA or existing partial secrets dir
+        if [ "$has_ca_crt" = "true" ] || [ "$has_ca_key" = "true" ]; then
+            kiq_log_err "Partially missing CA material detected under '${secrets_dir}' (ca.crt=${has_ca_crt}, ca.key=${has_ca_key}); refusing silent CA regeneration."
+            return 1
+        fi
+        if [ -d "$secrets_dir" ]; then
+            local existing_entries=""
+            existing_entries="$(ls -A "$secrets_dir" 2>/dev/null || true)"
+            if [ -n "$existing_entries" ]; then
+                kiq_log_err "Non-empty security directory '${secrets_dir}' lacks CA material (partial/corrupt state); refusing silent CA regeneration."
+                return 1
+            fi
+        fi
+
+        # Fresh authorized environment: stage full generation and validate before activating
+        umask 077
+        mkdir -p -m 0700 "$(dirname "$secrets_dir")"
+        local staging_dir="${secrets_dir}.staging.$$"
+        rm -rf "$staging_dir"
+        mkdir -p -m 0700 "${staging_dir}/ca"
+
+        if ! openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "${staging_dir}/ca/ca.key" \
+            -out "${staging_dir}/ca/ca.crt" \
+            -days "${KIQ_TLS_CERT_DAYS:-365}" \
+            -subj "/O=KIQ/OU=${ENVIRONMENT:-custom}/CN=kiq-ca-${project}" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1; then
+            kiq_log_err "Failed to generate environment CA certificate"
+            rm -rf "$staging_dir"
+            return 1
+        fi
+        chmod 600 "${staging_dir}/ca/ca.key" "${staging_dir}/ca/ca.crt"
+
+        if ! _kiq_sec_build_nodes_into_dir "$staging_dir" "$daemon_id" "$project" "$policy_json"; then
+            rm -rf "$staging_dir"
+            return 1
+        fi
+        if ! kiq_sec_validate_environment_security "$staging_dir" "$daemon_id" "$project"; then
+            kiq_log_err "Staged security material failed validation; aborting without activating"
+            rm -rf "$staging_dir"
+            return 1
+        fi
+        _kiq_sec_atomic_swap_staged_dir "$staging_dir" "$secrets_dir" || return 1
+        return 0
+    fi
+
+    # replace_certs == true: NEVER generate a new CA; stage & validate before swapping!
+    if [ "$has_ca_crt" != "true" ] || [ "$has_ca_key" != "true" ]; then
+        kiq_log_err "Certificate replacement aborted: existing CA certificate and private key are required under '${secrets_dir}/ca' (refusing to generate a new CA)"
+        return 1
+    fi
+    kiq_sec_validate_ca_pair "${secrets_dir}/ca/ca.crt" "${secrets_dir}/ca/ca.key" || return 1
+
+    umask 077
+    local staging_dir="${secrets_dir}.staging.$$"
+    rm -rf "$staging_dir"
+    mkdir -p -m 0700 "${staging_dir}/ca" "${staging_dir}/credentials"
+    cp "${secrets_dir}/ca/ca.crt" "${staging_dir}/ca/ca.crt"
+    cp "${secrets_dir}/ca/ca.key" "${staging_dir}/ca/ca.key"
+    chmod 600 "${staging_dir}/ca/ca.crt" "${staging_dir}/ca/ca.key"
+    if [ -f "${secrets_dir}/credentials/principals.secret.json" ] && [ ! -L "${secrets_dir}/credentials/principals.secret.json" ]; then
+        cp "${secrets_dir}/credentials/principals.secret.json" "${staging_dir}/credentials/principals.secret.json"
+        chmod 600 "${staging_dir}/credentials/principals.secret.json"
+    fi
+    if [ -f "${secrets_dir}/credentials/principal-state.json" ] && [ ! -L "${secrets_dir}/credentials/principal-state.json" ]; then
+        cp "${secrets_dir}/credentials/principal-state.json" "${staging_dir}/credentials/principal-state.json"
+        chmod 600 "${staging_dir}/credentials/principal-state.json"
+    fi
+
+    if ! _kiq_sec_build_nodes_into_dir "$staging_dir" "$daemon_id" "$project" "$policy_json"; then
+        kiq_log_err "Staged node certificate replacement failed; previous valid material preserved at '${secrets_dir}'"
+        rm -rf "$staging_dir"
+        return 1
+    fi
+    if ! kiq_sec_validate_environment_security "$staging_dir" "$daemon_id" "$project"; then
+        kiq_log_err "Staged replacement security material failed validation; previous valid material preserved at '${secrets_dir}'"
+        rm -rf "$staging_dir"
+        return 1
+    fi
+    _kiq_sec_atomic_swap_staged_dir "$staging_dir" "$secrets_dir" || return 1
+    return 0
+}
+
+# Staged externally supplied CA import (R04): validates imported CA cert/key
+# correspondence, trust properties, and complete generated node stores in a
+# staging directory BEFORE replacing live secrets_dir (preserves prior valid
+# material if import fails!).
+kiq_sec_import_ca_material() {
+    local import_dir="$1"
+    local secrets_dir="$2"
+    local daemon_id="$3"
+    local project="$4"
+    local policy_json="$5"
+
+    if [ ! -d "$import_dir" ] || [ -L "$import_dir" ]; then
+        kiq_log_err "Import directory missing or symlinked: ${import_dir}"
+        return 1
+    fi
+    kiq_sec_assert_safe_path "$import_dir" || return 1
+    kiq_sec_assert_safe_path "${import_dir}/ca.crt" "$import_dir" || return 1
+    kiq_sec_assert_safe_path "${import_dir}/ca.key" "$import_dir" || return 1
+    kiq_sec_assert_safe_path "$secrets_dir" "$(kiq_sec_secrets_root)" || return 1
+
+    if ! kiq_sec_validate_ca_pair "${import_dir}/ca.crt" "${import_dir}/ca.key"; then
+        kiq_log_err "Imported CA validation failed; existing security material untouched"
+        return 1
+    fi
+
+    umask 077
+    mkdir -p -m 0700 "$(dirname "$secrets_dir")"
+    local staging_dir="${secrets_dir}.staging.$$"
+    rm -rf "$staging_dir"
+    mkdir -p -m 0700 "${staging_dir}/ca" "${staging_dir}/credentials"
+    cp "${import_dir}/ca.crt" "${staging_dir}/ca/ca.crt"
+    cp "${import_dir}/ca.key" "${staging_dir}/ca/ca.key"
+    chmod 600 "${staging_dir}/ca/ca.crt" "${staging_dir}/ca/ca.key"
+
+    if [ -f "${secrets_dir}/credentials/principals.secret.json" ] && [ ! -L "${secrets_dir}/credentials/principals.secret.json" ]; then
+        cp "${secrets_dir}/credentials/principals.secret.json" "${staging_dir}/credentials/principals.secret.json"
+        chmod 600 "${staging_dir}/credentials/principals.secret.json"
+    fi
+    if [ -f "${secrets_dir}/credentials/principal-state.json" ] && [ ! -L "${secrets_dir}/credentials/principal-state.json" ]; then
+        cp "${secrets_dir}/credentials/principal-state.json" "${staging_dir}/credentials/principal-state.json"
+        chmod 600 "${staging_dir}/credentials/principal-state.json"
+    fi
+
+    if ! _kiq_sec_build_nodes_into_dir "$staging_dir" "$daemon_id" "$project" "$policy_json"; then
+        kiq_log_err "Failed building node material for imported CA; existing security material untouched"
+        rm -rf "$staging_dir"
+        return 1
+    fi
+    if ! kiq_sec_validate_environment_security "$staging_dir" "$daemon_id" "$project"; then
+        kiq_log_err "Imported CA staged validation failed; existing security material untouched"
+        rm -rf "$staging_dir"
+        return 1
+    fi
+    _kiq_sec_atomic_swap_staged_dir "$staging_dir" "$secrets_dir" || return 1
+    return 0
+}
+
+# Fail-closed validation of all TLS certificates, CA pair, exact SAN entries,
+# PKCS12 keystore & truststore contents/passwords/fingerprints, canonical DN
+# principal mapping, mandatory tls-metadata.json environment binding, required
+# server/client secret files, permissions, and symlink hygiene (EU15-EU22, R02, R07).
 kiq_sec_validate_environment_security() {
     local secrets_dir="$1"
     local daemon_id="$2"
@@ -636,33 +974,42 @@ kiq_sec_validate_environment_security() {
     kiq_sec_assert_permissions "$ca_crt" "file" || return 1
     kiq_sec_assert_permissions "$ca_key" "file" || return 1
 
-    # Verify environment binding metadata (prevent accidental cross-env security reuse unless opted in)
+    # R07: Mandatory environment-binding metadata (missing/corrupt metadata fails closed!)
     local meta_file="${secrets_dir}/tls-metadata.json"
-    if [ -f "$meta_file" ] && [ "${KIQ_ALLOW_SHARED_CERTS:-false}" != "true" ]; then
-        python3 -c '
+    kiq_sec_assert_safe_path "$meta_file" "$secrets_dir" || return 1
+    kiq_sec_assert_permissions "$meta_file" "file" || return 1
+    python3 -c '
 import json, sys
-path, exp_daemon, exp_proj = sys.argv[1:4]
-with open(path) as f:
-    d = json.load(f)
+path, exp_daemon, exp_proj, allow_shared = sys.argv[1:5]
+try:
+    with open(path) as f:
+        d = json.load(f)
+except Exception as exc:
+    print(f"Malformed tls-metadata.json ({path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(d, dict) or d.get("schema_version") != 1:
+    print(f"Unsupported or malformed tls-metadata.json schema ({path})", file=sys.stderr)
+    sys.exit(1)
 did = d.get("docker_daemon_id")
 proj = d.get("compose_project")
-if did != exp_daemon or proj != exp_proj:
+if not isinstance(did, str) or not did or not isinstance(proj, str) or not proj:
+    print(f"tls-metadata.json missing required binding fields ({path})", file=sys.stderr)
+    sys.exit(1)
+if allow_shared != "true" and (did != exp_daemon or proj != exp_proj):
     print(f"Cross-environment security material reuse rejected: metadata bound to ({did}, {proj}), current ({exp_daemon}, {exp_proj})", file=sys.stderr)
     sys.exit(1)
-' "$meta_file" "$daemon_id" "$project" || return 1
+' "$meta_file" "$daemon_id" "$project" "${KIQ_ALLOW_SHARED_CERTS:-false}" || return 1
+
+    # Validate CA cert, CA:TRUE, lifetime, and CA cert/key correspondence (R04, R07)
+    kiq_sec_validate_ca_pair "$ca_crt" "$ca_key" || return 1
+    local ca_fp=""
+    ca_fp="$(openssl x509 -in "$ca_crt" -noout -fingerprint -sha256 2>/dev/null | awk -F= '{print $2}')"
+    if [ -z "$ca_fp" ]; then
+        kiq_log_err "Failed to compute CA certificate SHA-256 fingerprint"
+        return 1
     fi
 
     local min_valid_secs=$(( ${KIQ_TLS_MIN_VALID_DAYS:-14} * 86400 ))
-    # Validate CA cert is valid X.509 and not expired
-    if ! openssl x509 -in "$ca_crt" -noout >/dev/null 2>&1; then
-        kiq_log_err "Invalid CA certificate: ${ca_crt}"
-        return 1
-    fi
-    if ! openssl x509 -in "$ca_crt" -checkend "$min_valid_secs" -noout >/dev/null 2>&1; then
-        kiq_log_err "CA certificate is expired or expires within ${KIQ_TLS_MIN_VALID_DAYS:-14} days: ${ca_crt}"
-        return 1
-    fi
-
     local node_specs="
 kafka-controller-1:
 kafka-controller-2:
@@ -672,24 +1019,32 @@ kafka-2:${EXTERNAL_KAFKA_2_HOST:-localhost}
 kafka-3:${EXTERNAL_KAFKA_3_HOST:-localhost}
 kiq-admin:
 "
-    local spec node ext_host node_dir crt key
+    local spec node ext_host node_dir crt key ks ts ks_creds key_creds ts_creds
     for spec in $node_specs; do
         node="${spec%%:*}"
         ext_host="${spec#*:}"
         node_dir="${secrets_dir}/nodes/${node}"
         crt="${node_dir}/${node}.crt"
         key="${node_dir}/${node}.key"
+        ks="${node_dir}/kafka.keystore.p12"
+        ts="${node_dir}/kafka.truststore.p12"
+        ks_creds="${node_dir}/keystore_creds"
+        key_creds="${node_dir}/key_creds"
+        ts_creds="${node_dir}/truststore_creds"
 
         kiq_sec_assert_safe_path "$node_dir" "$secrets_dir" || return 1
         kiq_sec_assert_permissions "$node_dir" "dir" || return 1
         kiq_sec_assert_safe_path "$crt" "$secrets_dir" || return 1
         kiq_sec_assert_safe_path "$key" "$secrets_dir" || return 1
+        kiq_sec_assert_safe_path "$ks" "$secrets_dir" || return 1
+        kiq_sec_assert_safe_path "$ts" "$secrets_dir" || return 1
         kiq_sec_assert_permissions "$crt" "file" || return 1
         kiq_sec_assert_permissions "$key" "file" || return 1
-        kiq_sec_assert_permissions "${node_dir}/kafka.keystore.p12" "file" || return 1
-        kiq_sec_assert_permissions "${node_dir}/kafka.truststore.p12" "file" || return 1
-        kiq_sec_assert_permissions "${node_dir}/keystore_creds" "file" || return 1
-        kiq_sec_assert_permissions "${node_dir}/truststore_creds" "file" || return 1
+        kiq_sec_assert_permissions "$ks" "file" || return 1
+        kiq_sec_assert_permissions "$ts" "file" || return 1
+        kiq_sec_assert_permissions "$ks_creds" "file" || return 1
+        kiq_sec_assert_permissions "$key_creds" "file" || return 1
+        kiq_sec_assert_permissions "$ts_creds" "file" || return 1
 
         # 1. Valid X.509 certificate
         if ! openssl x509 -in "$crt" -noout >/dev/null 2>&1; then
@@ -707,48 +1062,191 @@ kiq-admin:
             return 1
         fi
         # 4. Certificate / private key public-key match (EU18)
-        local crt_pub key_pub
+        local crt_pub key_pub crt_fp
         crt_pub="$(openssl x509 -in "$crt" -pubkey -noout 2>/dev/null || true)"
         key_pub="$(openssl pkey -in "$key" -pubout 2>/dev/null || true)"
         if [ -z "$crt_pub" ] || [ -z "$key_pub" ] || [ "$crt_pub" != "$key_pub" ]; then
             kiq_log_err "Certificate and private key mismatch for '${node}' (${crt} vs ${key})"
             return 1
         fi
-        # 5. Required DNS & external advertised host/IP SAN verification (EU17)
+        crt_fp="$(openssl x509 -in "$crt" -noout -fingerprint -sha256 2>/dev/null | awk -F= '{print $2}')"
+
+        # 5. R02: Canonical RFC2253 DN principal mapping matches expected node identity
+        local rfc2253_subj mapped_principal
+        rfc2253_subj="$(openssl x509 -in "$crt" -noout -subject -nameopt RFC2253 2>/dev/null || true)"
+        mapped_principal="$(kiq_sec_map_ssl_principal "$rfc2253_subj")"
+        if [ "$mapped_principal" != "$node" ]; then
+            kiq_log_err "Certificate subject DN '${rfc2253_subj}' maps to principal '${mapped_principal}', expected '${node}'"
+            return 1
+        fi
+
+        # 6. R07: Exact SAN entry matching (NO substring matches like kafka-1 matching kafka-10!)
         local san_text
         san_text="$(openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null || true)"
         if ! python3 -c '
 import ipaddress, sys
 san_text, node, ext_host = sys.argv[1:4]
-required = [f"DNS:{node}"]
+parsed = set()
+for line in san_text.splitlines():
+    stripped = line.strip()
+    if not stripped or stripped.startswith("X509v3 Subject Alternative Name"):
+        continue
+    for token in stripped.split(","):
+        tok = token.strip()
+        if tok.startswith("DNS:"):
+            parsed.add(("DNS", tok[4:].strip().lower()))
+        elif tok.startswith("IP Address:"):
+            raw_ip = tok[len("IP Address:"):].strip()
+            try:
+                parsed.add(("IP", str(ipaddress.ip_address(raw_ip))))
+            except ValueError:
+                parsed.add(("IP", raw_ip))
+        elif tok.startswith("IP:"):
+            raw_ip = tok[3:].strip()
+            try:
+                parsed.add(("IP", str(ipaddress.ip_address(raw_ip))))
+            except ValueError:
+                parsed.add(("IP", raw_ip))
+
+required = [("DNS", node.lower())]
 if ext_host:
     try:
-        ipaddress.ip_address(ext_host)
-        required.append(f"IP Address:{ext_host}")
+        required.append(("IP", str(ipaddress.ip_address(ext_host))))
     except ValueError:
-        required.append(f"DNS:{ext_host}")
-for req in required:
-    # OpenSSL prints "IP Address:1.2.3.4" or "DNS:foo"
-    if req not in san_text:
-        print(f"Certificate SAN mismatch for {node}: missing required SAN {req!r} in ({san_text.strip()})", file=sys.stderr)
+        required.append(("DNS", ext_host.lower()))
+
+for kind, val in required:
+    if (kind, val) not in parsed:
+        print(f"Exact certificate SAN mismatch for {node}: missing required ({kind}:{val}) in parsed SAN set {sorted(parsed)}", file=sys.stderr)
         sys.exit(1)
 ' "$san_text" "$node" "$ext_host"; then
             return 1
         fi
+
+        # 7. R07: Validate actual PKCS12 keystore password, leaf cert fingerprint & key match
+        local ks_cert_pem="" ks_fp="" ks_key_pem="" ks_key_pub=""
+        if ! ks_cert_pem="$(openssl pkcs12 -in "$ks" -passin "file:${ks_creds}" -nokeys -clcerts 2>/dev/null)" || [ -z "$ks_cert_pem" ]; then
+            kiq_log_err "Failed to open PKCS12 keystore '${ks}' with credentials '${ks_creds}'"
+            return 1
+        fi
+        ks_fp="$(printf "%s\n" "$ks_cert_pem" | openssl x509 -noout -fingerprint -sha256 2>/dev/null | awk -F= '{print $2}')"
+        if [ -z "$ks_fp" ] || [ "$ks_fp" != "$crt_fp" ]; then
+            kiq_log_err "PKCS12 keystore '${ks}' certificate fingerprint (${ks_fp:-empty}) does not match '${crt}' (${crt_fp})"
+            return 1
+        fi
+        if ! ks_key_pem="$(openssl pkcs12 -in "$ks" -passin "file:${key_creds}" -nocerts -nodes 2>/dev/null)" || [ -z "$ks_key_pem" ]; then
+            kiq_log_err "Failed to extract private key from PKCS12 keystore '${ks}' using '${key_creds}'"
+            return 1
+        fi
+        ks_key_pub="$(printf "%s\n" "$ks_key_pem" | openssl pkey -pubout 2>/dev/null || true)"
+        if [ -z "$ks_key_pub" ] || [ "$ks_key_pub" != "$crt_pub" ]; then
+            kiq_log_err "PKCS12 keystore '${ks}' private key does not match leaf certificate '${crt}'"
+            return 1
+        fi
+
+        # 8. R07: Validate actual PKCS12 truststore password & CA certificate fingerprint
+        local ts_certs_pem="" ts_fp=""
+        if ! ts_certs_pem="$(openssl pkcs12 -in "$ts" -passin "file:${ts_creds}" -nokeys 2>/dev/null)" || [ -z "$ts_certs_pem" ]; then
+            kiq_log_err "Failed to open PKCS12 truststore '${ts}' with credentials '${ts_creds}'"
+            return 1
+        fi
+        ts_fp="$(printf "%s\n" "$ts_certs_pem" | openssl x509 -noout -fingerprint -sha256 2>/dev/null | awk -F= '{print $2}')"
+        if [ -z "$ts_fp" ] || [ "$ts_fp" != "$ca_fp" ]; then
+            kiq_log_err "PKCS12 truststore '${ts}' CA fingerprint (${ts_fp:-empty}) does not match environment CA '${ca_crt}' (${ca_fp})"
+            return 1
+        fi
     done
 
-    # Verify required broker/controller client configs exist with restrictive permissions
+    # 9. Verify required server & client secret files exist with restrictive permissions (R07)
+    kiq_sec_assert_safe_path "${secrets_dir}/credentials/principals.secret.json" "$secrets_dir" || return 1
+    kiq_sec_assert_permissions "${secrets_dir}/credentials/principals.secret.json" "file" || return 1
+    kiq_sec_assert_safe_path "${secrets_dir}/credentials/store.pass" "$secrets_dir" || return 1
+    kiq_sec_assert_permissions "${secrets_dir}/credentials/store.pass" "file" || return 1
+    kiq_sec_assert_safe_path "${secrets_dir}/clients/truststore.p12" "$secrets_dir" || return 1
+    kiq_sec_assert_permissions "${secrets_dir}/clients/truststore.p12" "file" || return 1
+
     local ctrl brk
     for ctrl in kafka-controller-1 kafka-controller-2 kafka-controller-3; do
+        kiq_sec_assert_safe_path "${secrets_dir}/nodes/${ctrl}/controller-admin.properties" "$secrets_dir" || return 1
         kiq_sec_assert_permissions "${secrets_dir}/nodes/${ctrl}/controller-admin.properties" "file" || return 1
+        kiq_sec_assert_safe_path "${secrets_dir}/nodes/${ctrl}/bootstrap-scram.args" "$secrets_dir" || return 1
         kiq_sec_assert_permissions "${secrets_dir}/nodes/${ctrl}/bootstrap-scram.args" "file" || return 1
     done
     for brk in kafka-1 kafka-2 kafka-3; do
+        kiq_sec_assert_safe_path "${secrets_dir}/nodes/${brk}/broker_jaas.conf" "$secrets_dir" || return 1
         kiq_sec_assert_permissions "${secrets_dir}/nodes/${brk}/broker_jaas.conf" "file" || return 1
+        kiq_sec_assert_safe_path "${secrets_dir}/nodes/${brk}/broker-admin.properties" "$secrets_dir" || return 1
         kiq_sec_assert_permissions "${secrets_dir}/nodes/${brk}/broker-admin.properties" "file" || return 1
+        kiq_sec_assert_safe_path "${secrets_dir}/nodes/${brk}/readiness-client.properties" "$secrets_dir" || return 1
         kiq_sec_assert_permissions "${secrets_dir}/nodes/${brk}/readiness-client.properties" "file" || return 1
+        kiq_sec_assert_safe_path "${secrets_dir}/nodes/${brk}/bootstrap-scram.args" "$secrets_dir" || return 1
         kiq_sec_assert_permissions "${secrets_dir}/nodes/${brk}/bootstrap-scram.args" "file" || return 1
     done
 
+    return 0
+}
+
+# R07: Verify environment secrets directory ownership BEFORE destructive purge.
+# Rejects symlinked/path-escaped directories or foreign tls-metadata.json binding.
+kiq_sec_verify_secrets_ownership_for_purge() {
+    local daemon_id="$1"
+    local project="$2"
+    local env_sec_dir
+    env_sec_dir="$(kiq_sec_env_secrets_dir "$daemon_id" "$project")"
+
+    if [ ! -e "$env_sec_dir" ] && [ ! -L "$env_sec_dir" ]; then
+        return 0
+    fi
+    kiq_sec_assert_safe_path "$env_sec_dir" "$(kiq_sec_secrets_root)" || return 1
+    if [ ! -d "$env_sec_dir" ]; then
+        kiq_log_err "Environment secrets path is not a directory: '${env_sec_dir}'"
+        return 1
+    fi
+
+    local meta_file="${env_sec_dir}/tls-metadata.json"
+    if [ -e "$meta_file" ] || [ -L "$meta_file" ]; then
+        kiq_sec_assert_safe_path "$meta_file" "$env_sec_dir" || return 1
+        python3 -c '
+import json, sys
+path, exp_daemon, exp_proj = sys.argv[1:4]
+try:
+    with open(path) as f:
+        d = json.load(f)
+except Exception as exc:
+    print(f"Malformed secrets metadata before purge ({path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(d, dict) or d.get("schema_version") != 1:
+    print(f"Unsupported secrets metadata schema before purge ({path})", file=sys.stderr)
+    sys.exit(1)
+if d.get("docker_daemon_id") != exp_daemon or d.get("compose_project") != exp_proj:
+    found_d = d.get("docker_daemon_id")
+    found_p = d.get("compose_project")
+    print(f"Foreign secret ownership rejected before purge: bound to ({found_d}, {found_p}), target ({exp_daemon}, {exp_proj})", file=sys.stderr)
+    sys.exit(1)
+' "$meta_file" "$daemon_id" "$project" || return 1
+    elif [ -d "${env_sec_dir}/ca" ] || [ -d "${env_sec_dir}/nodes" ]; then
+        kiq_log_err "Environment secrets directory '${env_sec_dir}' contains TLS material without verifiable tls-metadata.json ownership record (fail-closed)"
+        return 1
+    fi
+    return 0
+}
+
+# R07: Fail-closed removal of verified environment secrets directory during purge.
+# Propagates removal failure (never silently warns and returns 0!).
+kiq_sec_remove_env_secrets_dir() {
+    local daemon_id="$1"
+    local project="$2"
+    local env_sec_dir
+    env_sec_dir="$(kiq_sec_env_secrets_dir "$daemon_id" "$project")"
+
+    if [ ! -e "$env_sec_dir" ] && [ ! -L "$env_sec_dir" ]; then
+        return 0
+    fi
+    kiq_sec_verify_secrets_ownership_for_purge "$daemon_id" "$project" || return 1
+
+    if ! rm -rf "$env_sec_dir" 2>/dev/null || [ -e "$env_sec_dir" ] || [ -L "$env_sec_dir" ]; then
+        kiq_log_err "Failed to remove environment secrets directory '${env_sec_dir}' (residual secrets remain)"
+        return 1
+    fi
     return 0
 }

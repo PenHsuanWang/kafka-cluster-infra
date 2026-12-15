@@ -364,10 +364,14 @@ _KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT="true"
 kiq_kraft_acquire_lifecycle_lock "$lifecycle_daemon_id" "$COMPOSE_PROJECT_NAME" "start" || fail_stage "$CURRENT_STAGE" "Failed to acquire project lifecycle lock (concurrent operation or stale lock)"
 
 CURRENT_STAGE="3.compose_validation"
-# Prepare or validate persistent environment manifest under the lock (WP03.1: rejects relabeling & downgrade)
-kiq_env_prepare_manifest "$lifecycle_daemon_id" || fail_stage "$CURRENT_STAGE" "Environment manifest validation or cross-environment isolation check failed"
+# R03: Verify project & cross-mode ownership BEFORE mutating environment manifest or secrets!
+kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project or cross-mode ownership verification failed before environment mutation"
 
-# Secure KRaft mode prepares/validates TLS & secret material BEFORE Compose validation & startup (WP03.3)
+# Prepare or validate persistent environment manifest under the lock (R03: rejects silent adoption,
+# relabeling, security downgrade, malformed sibling manifests, and foreign KRaft Cluster ID)
+kiq_env_prepare_manifest "$lifecycle_daemon_id" "" "true" || fail_stage "$CURRENT_STAGE" "Environment manifest validation or cross-environment isolation check failed"
+
+# Secure KRaft mode prepares/validates TLS & secret material BEFORE Compose validation & startup (WP03.3, R04)
 # and defaults to core-only (no unauthenticated auxiliary UI/JMX started by default; WP03.8, EC15)
 if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
     CORE_ONLY=true
@@ -381,7 +385,6 @@ if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
 fi
 
 kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --quiet || fail_stage "$CURRENT_STAGE" "Effective Compose configuration is invalid"
-kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project or cross-mode ownership verification failed"
 kiq_log_ok "Lifecycle lock acquired; Compose configuration and cross-mode project ownership verified"
 
 # Stage 4: Execute resource and storage preflight (propagate --core-only consistently, R05)
@@ -402,6 +405,8 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     kiq_log_info "[Stage 5] Verifying/initializing persistent KRaft Cluster ID and storage under lifecycle lock..."
     kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Cross-mode project ownership revalidation failed under lock"
     kiq_kraft_prepare_identity_and_storage || fail_stage "$CURRENT_STAGE" "KRaft persistent identity or storage safety verification failed"
+    # R03: Verify prepared KRaft Cluster ID matches existing environment manifest BEFORE starting any container!
+    kiq_env_enforce_existing_manifest_if_present "$lifecycle_daemon_id" "$KRAFT_CLUSTER_ID" || fail_stage "$CURRENT_STAGE" "Environment manifest Cluster ID mismatch detected before container startup"
     kiq_log_ok "KRaft Cluster ID verified (cluster_id=${KRAFT_CLUSTER_ID}, first_init=${KIQ_KRAFT_FIRST_INIT})"
 
     CURRENT_STAGE="6.start_kraft_controllers"
@@ -447,7 +452,10 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     CURRENT_STAGE="10.confirm_kraft_storage"
     kiq_log_info "[Stage 10] Confirming persistent KRaft node metadata across all 6 volumes..."
     kiq_kraft_confirm_initialized || fail_stage "$CURRENT_STAGE" "Post-init verification of KRaft meta.properties failed"
-    kiq_env_finalize_manifest "$lifecycle_daemon_id" "$KRAFT_CLUSTER_ID" "initialized" || fail_stage "$CURRENT_STAGE" "Failed to finalize environment manifest with verified Cluster ID"
+    # R03: Record verified Cluster ID while keeping state=initializing until ACL bootstrap, strict health & readiness pass
+    if [ "${KIQ_KRAFT_FIRST_INIT:-false}" = "true" ]; then
+        kiq_env_finalize_manifest "$lifecycle_daemon_id" "$KRAFT_CLUSTER_ID" "initializing" || fail_stage "$CURRENT_STAGE" "Failed to record verified Cluster ID in environment manifest"
+    fi
     kiq_log_ok "All 6 KRaft volumes verified with consistent cluster.id and node.id"
 
     if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
@@ -488,6 +496,10 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     fi
     kiq_log_ok "End-to-end readiness probe passed"
 
+    # R03: Finalize environment manifest state=initialized ONLY after ALL security bootstrap,
+    # ACL provisioning, strict health, and end-to-end readiness verification succeed.
+    kiq_env_finalize_manifest "$lifecycle_daemon_id" "$ESTABLISHED_CLUSTER_ID" "initialized" || fail_stage "$CURRENT_STAGE" "Failed to finalize environment manifest as initialized"
+
     CURRENT_STAGE="13.auxiliary_services"
     if [ "$CORE_ONLY" = "false" ]; then
         kiq_log_info "[Stage 13] Starting optional auxiliary services (kafka-ui, jmx-exporter)..."
@@ -504,7 +516,10 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     printf "\n%b=== KRaft Cluster Ready (Project: %s) ===%b\n\n" "$KIQ_GREEN" "$COMPOSE_PROJECT_NAME" "$KIQ_NC"
     kiq_print_context_summary
     printf "\nEffective Endpoints:\n"
-    printf "  Kafka External (PLAINTEXT): %s:%s, %s:%s, %s:%s (host bind: %s)\n" \
+    local_proto="PLAINTEXT"
+    [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ] && local_proto="SASL_SSL"
+    printf "  Kafka External (%s): %s:%s, %s:%s, %s:%s (host bind: %s)\n" \
+        "$local_proto" \
         "$EXTERNAL_KAFKA_1_HOST" "$EXTERNAL_KAFKA_1_PORT" \
         "$EXTERNAL_KAFKA_2_HOST" "$EXTERNAL_KAFKA_2_PORT" \
         "$EXTERNAL_KAFKA_3_HOST" "$EXTERNAL_KAFKA_3_PORT" \

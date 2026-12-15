@@ -239,6 +239,8 @@ case "$ACTION" in
     stop)
         acquire_lifecycle_lock "stop" || exit 1
         kiq_verify_project_identity standard
+        stop_daemon_id="$(kiq_get_docker_daemon_id)" || { kiq_log_err "Stop aborted: cannot query Docker daemon identity"; exit 1; }
+        kiq_env_enforce_existing_manifest_if_present "$stop_daemon_id" || { kiq_log_err "Stop aborted (fail-closed): environment manifest validation failed"; exit 1; }
         kiq_log_info "=== Stopping Kafka Cluster (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}) ==="
         if ! running_ids="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps \
             --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
@@ -265,6 +267,8 @@ case "$ACTION" in
     restart)
         acquire_lifecycle_lock "restart" || exit 1
         kiq_verify_project_identity standard
+        stop_daemon_id="$(kiq_get_docker_daemon_id)" || { kiq_log_err "Restart aborted: cannot query Docker daemon identity"; exit 1; }
+        kiq_env_enforce_existing_manifest_if_present "$stop_daemon_id" || { kiq_log_err "Restart aborted (fail-closed): environment manifest validation failed"; exit 1; }
         kiq_log_info "=== Safe Restart (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}, core_only: ${RESTART_CORE_ONLY}) ==="
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
             # Full 6-volume identity & metadata audit BEFORE mutating any container (R01, R10)
@@ -300,6 +304,8 @@ case "$ACTION" in
     down)
         acquire_lifecycle_lock "down" || exit 1
         kiq_verify_project_identity standard
+        stop_daemon_id="$(kiq_get_docker_daemon_id)" || { kiq_log_err "Down aborted: cannot query Docker daemon identity"; exit 1; }
+        kiq_env_enforce_existing_manifest_if_present "$stop_daemon_id" || { kiq_log_err "Down aborted (fail-closed): environment manifest validation failed"; exit 1; }
         kiq_log_info "=== Removing Containers & Network (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}, volumes PRESERVED) ==="
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
             stop_rc=0
@@ -340,6 +346,11 @@ case "$ACTION" in
         purge_daemon_id="$(kiq_get_docker_daemon_id)" || { kiq_log_err "Purge aborted (fail-closed): cannot query Docker daemon identity"; exit 1; }
         if ! kiq_env_verify_manifest_for_purge "$purge_daemon_id"; then
             kiq_log_err "Purge aborted (fail-closed): environment manifest ownership check failed before mutation (zero destructive operations performed)"
+            exit 1
+        fi
+        # R07: Verify secrets directory ownership BEFORE any destructive mutation
+        if ! kiq_sec_verify_secrets_ownership_for_purge "$purge_daemon_id" "$COMPOSE_PROJECT_NAME"; then
+            kiq_log_err "Purge aborted (fail-closed): environment secrets ownership verification failed before mutation (zero destructive operations performed)"
             exit 1
         fi
         if [ "$KAFKA_RUNTIME" = "kraft" ]; then
@@ -526,12 +537,11 @@ for name, spec in vols.items():
             kiq_log_err "PARTIAL PURGE FAILURE for project '${COMPOSE_PROJECT_NAME}': volumes removed, but environment manifest removal failed"
             exit 1
         fi
-        # Clean up this exact environment's generated secrets directory (never affects sibling environments)
-        env_sec_dir="$(kiq_sec_env_secrets_dir "$purge_daemon_id" "$COMPOSE_PROJECT_NAME")"
-        if [ -d "$env_sec_dir" ] && [ ! -L "$env_sec_dir" ]; then
-            if kiq_sec_assert_safe_path "$env_sec_dir" "$(kiq_sec_secrets_root)" 2>/dev/null; then
-                rm -rf "$env_sec_dir" 2>/dev/null || kiq_log_warn "Unable to remove secrets directory '${env_sec_dir}'"
-            fi
+        # R07: Clean up this exact environment's generated secrets directory fail-closed
+        # (re-verifies ownership, never affects sibling environments, propagates cleanup failure)
+        if ! kiq_sec_remove_env_secrets_dir "$purge_daemon_id" "$COMPOSE_PROJECT_NAME"; then
+            kiq_log_err "PARTIAL PURGE FAILURE for project '${COMPOSE_PROJECT_NAME}': volumes and manifest cleaned, but environment secrets cleanup failed (recovery evidence preserved)"
+            exit 1
         fi
 
         # 8. Explicitly release lifecycle lock and propagate any release failure (R10)
