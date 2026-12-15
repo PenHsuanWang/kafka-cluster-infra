@@ -49,6 +49,12 @@ KIQ_FOREIGN_VOLUME_KEYS="kraft-controller-1-metadata kraft-controller-2-metadata
 # CONFIRM_PROJECT, etc.) are intentionally excluded and rejected in env files.
 KIQ_SUPPORTED_CONFIG_KEYS="
 KAFKA_RUNTIME
+ENVIRONMENT
+KAFKA_SECURITY_MODE
+ENVIRONMENT_FAULT_POLICY
+KIQ_PRINCIPALS_POLICY_FILE
+KIQ_TLS_CERT_DAYS
+KIQ_TLS_MIN_VALID_DAYS
 COMPOSE_PROJECT_NAME
 KRAFT_COMPOSE_PROJECT_NAME
 KAFKA_VERSION
@@ -362,6 +368,23 @@ kiq_parse_env_file() {
     return 0
 }
 
+# Validate named environment identifier strictly against path traversal (WP03.1, EU03)
+kiq_validate_environment_name() {
+    local env_name="$1"
+    if [ -z "$env_name" ]; then
+        return 0
+    fi
+    case "$env_name" in
+        local-dev|integration|resilience-lab|performance)
+            return 0
+            ;;
+        *)
+            kiq_log_err "Invalid ENVIRONMENT '${env_name}' (supported values: local-dev, integration, resilience-lab, performance)"
+            return 1
+            ;;
+    esac
+}
+
 # Validate named resource profile identifier strictly against path traversal (R02)
 kiq_validate_profile_name() {
     local prof="$1"
@@ -409,11 +432,15 @@ kiq_load_runtime_config() {
     # Track keys explicitly provided by caller shell or explicit ENV_FILE (not root .env)
     local explicit_project_override=false
     local explicit_subnet_override=false
+    local explicit_runtime_override=false
     if _kiq_is_shell_overridden "COMPOSE_PROJECT_NAME"; then
         explicit_project_override=true
     fi
     if _kiq_is_shell_overridden "SUBNET"; then
         explicit_subnet_override=true
+    fi
+    if _kiq_is_shell_overridden "KAFKA_RUNTIME"; then
+        explicit_runtime_override=true
     fi
 
     # Track loaded config sources for observability/debugging
@@ -426,7 +453,7 @@ kiq_load_runtime_config() {
         KIQ_CONFIG_SOURCES="${KIQ_CONFIG_SOURCES} ${default_env}"
     fi
 
-    # Layer 3: named resource profile (PROFILE=local-dev|integration|performance|legacy-8g)
+    # Layer 3b: named resource profile (PROFILE=local-dev|integration|performance|legacy-8g)
     if [ -n "${PROFILE:-}" ]; then
         kiq_validate_profile_name "$PROFILE" || return 1
         local profiles_dir="${KIQ_REPO_ROOT}/config/profiles"
@@ -447,6 +474,32 @@ kiq_load_runtime_config() {
         KIQ_CONFIG_SOURCES="${KIQ_CONFIG_SOURCES} ${profile_file}"
     fi
 
+    # Layer 3a: named environment purpose (ENVIRONMENT=local-dev|integration|resilience-lab|performance) (WP03.1)
+    if [ -n "${ENVIRONMENT:-}" ]; then
+        kiq_validate_environment_name "$ENVIRONMENT" || return 1
+        local envs_dir="${KIQ_REPO_ROOT}/config/environments"
+        local env_preset_file="${envs_dir}/${ENVIRONMENT}.env"
+        if [ ! -f "$env_preset_file" ]; then
+            kiq_log_err "Environment preset file missing for ENVIRONMENT='${ENVIRONMENT}' (expected ${env_preset_file})"
+            return 1
+        fi
+        local resolved_env_dir resolved_expected_env_dir
+        resolved_env_dir="$(cd "$(dirname "$env_preset_file")" && pwd -P)"
+        resolved_expected_env_dir="$(cd "$envs_dir" && pwd -P)"
+        if [ "$resolved_env_dir" != "$resolved_expected_env_dir" ]; then
+            kiq_log_err "Environment path escape rejected for '${ENVIRONMENT}'"
+            return 1
+        fi
+        kiq_parse_env_file "$env_preset_file" || return 1
+        KIQ_CONFIG_SOURCES="${KIQ_CONFIG_SOURCES} ${env_preset_file}"
+        case "${_KIQ_LAST_PARSED_KEYS:-}" in
+            *" COMPOSE_PROJECT_NAME "*) explicit_project_override=true ;;
+        esac
+        case "${_KIQ_LAST_PARSED_KEYS:-}" in
+            *" SUBNET "*) explicit_subnet_override=true ;;
+        esac
+    fi
+
     # Layer 2: explicit ENV_FILE
     if [ -n "${ENV_FILE:-}" ]; then
         local resolved_env_file="$ENV_FILE"
@@ -465,6 +518,9 @@ kiq_load_runtime_config() {
         case "${_KIQ_LAST_PARSED_KEYS:-}" in
             *" SUBNET "*) explicit_subnet_override=true ;;
         esac
+        case "${_KIQ_LAST_PARSED_KEYS:-}" in
+            *" KAFKA_RUNTIME "*) explicit_runtime_override=true ;;
+        esac
     fi
 
     # Layer 5: Built-in safe defaults for anything still unset (never overwrite explicit empty shell values!)
@@ -477,6 +533,23 @@ kiq_load_runtime_config() {
     }
 
     _kiq_default_if_unset KAFKA_RUNTIME "zookeeper"
+    _kiq_default_if_unset ENVIRONMENT ""
+    _kiq_default_if_unset KAFKA_SECURITY_MODE "plaintext"
+    _kiq_default_if_unset ENVIRONMENT_FAULT_POLICY "deny"
+    _kiq_default_if_unset KIQ_PRINCIPALS_POLICY_FILE "config/security/principals.example.yml"
+    _kiq_default_if_unset KIQ_TLS_CERT_DAYS "365"
+    _kiq_default_if_unset KIQ_TLS_MIN_VALID_DAYS "14"
+
+    # Named secure environments (integration, resilience-lab, performance) default to modern KRaft
+    # ONLY when the operator did not explicitly request KAFKA_RUNTIME in shell or ENV_FILE.
+    # Explicit KAFKA_RUNTIME=zookeeper with sasl_ssl is preserved here so kiq_validate_config rejects it fail-closed.
+    if [ "$explicit_runtime_override" = "false" ] && [ -n "${ENVIRONMENT:-}" ]; then
+        case "$ENVIRONMENT" in
+            integration|resilience-lab|performance)
+                KAFKA_RUNTIME="kraft"
+                ;;
+        esac
+    fi
     _kiq_default_if_unset COMPOSE_PROJECT_NAME "kafka-prod-cluster"
     _kiq_default_if_unset KRAFT_COMPOSE_PROJECT_NAME "kafka-kraft-cluster"
     _kiq_default_if_unset KAFKA_VERSION "7.5.0"
@@ -592,7 +665,16 @@ kiq_load_runtime_config() {
     fi
 
     KIQ_COMPOSE_FILE="$expected_compose"
-    export KIQ_COMPOSE_FILE KIQ_EFFECTIVE_KAFKA_VERSION KIQ_EFFECTIVE_UI_IMAGE
+    KIQ_SECURITY_COMPOSE_FILE=""
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ] && [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+        KIQ_SECURITY_COMPOSE_FILE="${KIQ_REPO_ROOT}/docker-compose.kraft.security.yml"
+        if [ -z "${KIQ_ENV_SECRETS_DIR:-}" ]; then
+            local state_root="${KIQ_STATE_DIR:-${HOME}/.kiq}"
+            KIQ_ENV_SECRETS_DIR="${state_root}/secrets/pending/${COMPOSE_PROJECT_NAME}"
+        fi
+    fi
+    export KIQ_COMPOSE_FILE KIQ_SECURITY_COMPOSE_FILE KIQ_ENV_SECRETS_DIR
+    export KIQ_EFFECTIVE_KAFKA_VERSION KIQ_EFFECTIVE_UI_IMAGE
     export KIQ_ZK_SERVICES KIQ_KRAFT_CONTROLLER_SERVICES KIQ_CONTROL_PLANE_SERVICES
     export KIQ_KAFKA_SERVICES KIQ_REQUIRED_SERVICES KIQ_AUX_SERVICES
     export KIQ_EXPECTED_VOLUME_KEYS KIQ_FOREIGN_VOLUME_KEYS
@@ -686,6 +768,45 @@ kiq_validate_config() {
             errors=$((errors + 1))
             ;;
     esac
+
+    # Validate environment purpose, security mode, and fault policy axes (WP03.1, EU03, EU04, EC16)
+    if ! kiq_validate_environment_name "${ENVIRONMENT:-}"; then
+        errors=$((errors + 1))
+    fi
+    case "${KAFKA_SECURITY_MODE:-}" in
+        plaintext|sasl_ssl) ;;
+        *)
+            kiq_log_err "Invalid KAFKA_SECURITY_MODE='${KAFKA_SECURITY_MODE:-}' (supported: plaintext, sasl_ssl)"
+            errors=$((errors + 1))
+            ;;
+    esac
+    case "${ENVIRONMENT_FAULT_POLICY:-}" in
+        deny|allow_authorized) ;;
+        *)
+            kiq_log_err "Invalid ENVIRONMENT_FAULT_POLICY='${ENVIRONMENT_FAULT_POLICY:-}' (supported: deny, allow_authorized)"
+            errors=$((errors + 1))
+            ;;
+    esac
+    if [ "${ENVIRONMENT_FAULT_POLICY:-deny}" = "allow_authorized" ] && [ "${ENVIRONMENT:-}" != "resilience-lab" ]; then
+        kiq_log_err "Invalid policy combination: ENVIRONMENT_FAULT_POLICY='allow_authorized' is permitted ONLY when ENVIRONMENT='resilience-lab' (got ENVIRONMENT='${ENVIRONMENT:-unset}')"
+        errors=$((errors + 1))
+    fi
+    if [ "${KAFKA_RUNTIME:-zookeeper}" = "zookeeper" ] && [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+        kiq_log_err "Unsupported combination: KAFKA_RUNTIME='zookeeper' does not support KAFKA_SECURITY_MODE='sasl_ssl' (legacy mode will NOT silently downgrade to PLAINTEXT; use KAFKA_RUNTIME=kraft)"
+        errors=$((errors + 1))
+    fi
+    if [ -n "${KIQ_SECURITY_COMPOSE_FILE:-}" ] && [ ! -f "$KIQ_SECURITY_COMPOSE_FILE" ]; then
+        kiq_log_err "Security Compose override file not found: ${KIQ_SECURITY_COMPOSE_FILE}"
+        errors=$((errors + 1))
+    fi
+    if ! [[ "${KIQ_TLS_CERT_DAYS:-365}" =~ ^[0-9]+$ ]] || [ "${KIQ_TLS_CERT_DAYS:-365}" -lt 1 ]; then
+        kiq_log_err "Invalid KIQ_TLS_CERT_DAYS='${KIQ_TLS_CERT_DAYS:-}' (expected positive integer)"
+        errors=$((errors + 1))
+    fi
+    if ! [[ "${KIQ_TLS_MIN_VALID_DAYS:-14}" =~ ^[0-9]+$ ]]; then
+        kiq_log_err "Invalid KIQ_TLS_MIN_VALID_DAYS='${KIQ_TLS_MIN_VALID_DAYS:-}' (expected non-negative integer)"
+        errors=$((errors + 1))
+    fi
 
     if [ ! -f "$KIQ_COMPOSE_FILE" ]; then
         kiq_log_err "Compose file not found: ${KIQ_COMPOSE_FILE}"
@@ -1041,9 +1162,14 @@ kiq_compose() {
         kiq_detect_compose_cmd || return $?
     fi
 
+    local -a file_args=("-f" "$KIQ_COMPOSE_FILE")
+    if [ -n "${KIQ_SECURITY_COMPOSE_FILE:-}" ]; then
+        file_args+=("-f" "$KIQ_SECURITY_COMPOSE_FILE")
+    fi
+
     if [ "$KIQ_COMPOSE_MODE" = "plugin" ]; then
         kiq_docker compose \
-            -f "$KIQ_COMPOSE_FILE" \
+            "${file_args[@]}" \
             --project-directory "$KIQ_REPO_ROOT" \
             -p "$COMPOSE_PROJECT_NAME" \
             "$@"
@@ -1051,13 +1177,13 @@ kiq_compose() {
         if [ -n "${KIQ_LEGACY_DOCKER_HOST:-}" ]; then
             DOCKER_HOST="$KIQ_LEGACY_DOCKER_HOST" DOCKER_CONTEXT="$DOCKER_CONTEXT" \
                 "$KIQ_LEGACY_COMPOSE_BIN" \
-                -f "$KIQ_COMPOSE_FILE" \
+                "${file_args[@]}" \
                 --project-directory "$KIQ_REPO_ROOT" \
                 -p "$COMPOSE_PROJECT_NAME" \
                 "$@"
         else
             "$KIQ_LEGACY_COMPOSE_BIN" \
-                -f "$KIQ_COMPOSE_FILE" \
+                "${file_args[@]}" \
                 --project-directory "$KIQ_REPO_ROOT" \
                 -p "$COMPOSE_PROJECT_NAME" \
                 "$@"
@@ -1073,9 +1199,14 @@ kiq_compose_timeout() {
         kiq_detect_compose_cmd || return $?
     fi
 
+    local -a file_args=("-f" "$KIQ_COMPOSE_FILE")
+    if [ -n "${KIQ_SECURITY_COMPOSE_FILE:-}" ]; then
+        file_args+=("-f" "$KIQ_SECURITY_COMPOSE_FILE")
+    fi
+
     if [ "$KIQ_COMPOSE_MODE" = "plugin" ]; then
         kiq_docker_timeout "$timeout_sec" compose \
-            -f "$KIQ_COMPOSE_FILE" \
+            "${file_args[@]}" \
             --project-directory "$KIQ_REPO_ROOT" \
             -p "$COMPOSE_PROJECT_NAME" \
             "$@"
@@ -1083,13 +1214,13 @@ kiq_compose_timeout() {
         if [ -n "${KIQ_LEGACY_DOCKER_HOST:-}" ]; then
             DOCKER_HOST="$KIQ_LEGACY_DOCKER_HOST" DOCKER_CONTEXT="$DOCKER_CONTEXT" \
                 kiq_run_with_timeout "$timeout_sec" "$KIQ_LEGACY_COMPOSE_BIN" \
-                -f "$KIQ_COMPOSE_FILE" \
+                "${file_args[@]}" \
                 --project-directory "$KIQ_REPO_ROOT" \
                 -p "$COMPOSE_PROJECT_NAME" \
                 "$@"
         else
             kiq_run_with_timeout "$timeout_sec" "$KIQ_LEGACY_COMPOSE_BIN" \
-                -f "$KIQ_COMPOSE_FILE" \
+                "${file_args[@]}" \
                 --project-directory "$KIQ_REPO_ROOT" \
                 -p "$COMPOSE_PROJECT_NAME" \
                 "$@"
@@ -1430,9 +1561,14 @@ kiq_project_network_name() {
 # Print active runtime context summary (never prints credentials)
 kiq_print_context_summary() {
     printf "Runtime Mode:    %s\n" "${KAFKA_RUNTIME:-zookeeper}"
+    printf "Environment:     %s (fault_policy: %s)\n" "${ENVIRONMENT:-default}" "${ENVIRONMENT_FAULT_POLICY:-deny}"
+    printf "Security Mode:   %s\n" "${KAFKA_SECURITY_MODE:-plaintext}"
     printf "Project:         %s\n" "$COMPOSE_PROJECT_NAME"
     printf "Repo Root:       %s\n" "$KIQ_REPO_ROOT"
     printf "Compose File:    %s\n" "$KIQ_COMPOSE_FILE"
+    if [ -n "${KIQ_SECURITY_COMPOSE_FILE:-}" ]; then
+        printf "Security File:   %s\n" "$KIQ_SECURITY_COMPOSE_FILE"
+    fi
     printf "Compose CLI:     %s (%s)\n" "${KIQ_COMPOSE_MODE:-uninitialized}" "${KIQ_COMPOSE_VERSION:-unknown}"
     printf "Docker Context:  %s\n" "${DOCKER_CONTEXT:-$(kiq_docker context show 2>/dev/null || echo 'unknown')}"
     if [ "${KAFKA_RUNTIME:-zookeeper}" = "kraft" ]; then
