@@ -129,7 +129,7 @@ validate: ## Validate configuration contract and effective Compose rendering for
 test-static: ## Run T0 static validation (git diff --check, bash -n, both compose configs, optional shellcheck)
 	@./tests/run_static.sh
 
-test-unit: ## Run T1 unit regression test suite (PR01 98 + PR02 87 + PR03 EU01-EU30)
+test-unit: ## Run T1 unit regression test suite (PR01 98 + PR02 87 + PR03 EU01-EU30 + FIX01)
 	@./tests/unit/run_unit_tests.sh
 	@./tests/unit/run_review_fix_tests.sh
 	@./tests/unit/run_review_fix02_tests.sh
@@ -137,6 +137,7 @@ test-unit: ## Run T1 unit regression test suite (PR01 98 + PR02 87 + PR03 EU01-E
 	@./tests/unit/run_kraft_review_fix_tests.sh
 	@./tests/unit/run_kraft_review_fix02_tests.sh
 	@./tests/unit/run_pr03_unit_tests.sh
+	@./tests/unit/run_pr03_review_fix_tests.sh
 
 test-config: ## Run T2 effective Compose configuration test suite (PR01 CT01-CT12 + PR02 KC01-KC15 + PR03 EC01-EC16)
 	@python3 ./tests/configuration/test_effective_config.py

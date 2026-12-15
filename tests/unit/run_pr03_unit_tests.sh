@@ -512,6 +512,12 @@ if [ "$1" = "ps" ]; then
     exit 0
 fi
 if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi
+if [ "$1" = "compose" ] && [[ "$*" == *"kafka-metadata-quorum"* ]] && [[ "$*" == *"--status"* ]]; then
+    echo "ClusterId:              LabClusterId1234567890"
+    echo "LeaderId:               101"
+    echo "CurrentVoters:          [{\"id\": 101}, {\"id\": 102}, {\"id\": 103}]"
+    exit 0
+fi
 exit 0
 '
 # Seed verified integration AND resilience-lab manifests
