@@ -348,6 +348,137 @@ print(",".join(entries))
 ' "$service" "$external_host"
 }
 
+# R15: Enumerate and validate the COMPLETE trust-anchor inventory inside a PKCS12
+# truststore. Rejects missing expected CA OR any unexpected additional trusted CA
+# (unless explicitly listed in KIQ_EXTRA_TRUSTED_CA_FINGERPRINTS).
+kiq_sec_validate_truststore_anchors() {
+    local ts_path="$1"
+    local ts_creds="$2"
+    local expected_ca_fp="$3"
+
+    local ts_certs_pem=""
+    if ! ts_certs_pem="$(openssl pkcs12 -in "$ts_path" -passin "file:${ts_creds}" -nokeys 2>/dev/null)" || [ -z "$ts_certs_pem" ]; then
+        kiq_log_err "Failed to open PKCS12 truststore '${ts_path}' with credentials '${ts_creds}'"
+        return 1
+    fi
+
+    python3 -c '
+import re, subprocess, sys
+
+pem_blob, expected_fp, extra_raw, ts_path = sys.argv[1:5]
+blocks = re.findall(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+    pem_blob,
+    flags=re.DOTALL,
+)
+if not blocks:
+    print(f"PKCS12 truststore {ts_path} contains zero certificates", file=sys.stderr)
+    sys.exit(1)
+
+found_fps = []
+for blk in blocks:
+    proc = subprocess.run(
+        ["openssl", "x509", "-noout", "-fingerprint", "-sha256"],
+        input=blk + "\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 or "=" not in proc.stdout:
+        print(f"PKCS12 truststore {ts_path} contains an unreadable certificate entry", file=sys.stderr)
+        sys.exit(1)
+    fp = proc.stdout.strip().split("=", 1)[1].strip()
+    found_fps.append(fp)
+
+allowed = {expected_fp.strip()}
+for tok in extra_raw.replace(",", " ").split():
+    if tok.strip():
+        allowed.add(tok.strip())
+
+found_set = set(found_fps)
+if expected_fp.strip() not in found_set:
+    print(f"PKCS12 truststore {ts_path} is missing expected environment CA fingerprint ({expected_fp})", file=sys.stderr)
+    sys.exit(1)
+
+unexpected = sorted(found_set - allowed)
+if unexpected:
+    print(f"PKCS12 truststore {ts_path} contains {len(unexpected)} unexpected unauthorized trust anchor(s): {unexpected}", file=sys.stderr)
+    sys.exit(1)
+' "$ts_certs_pem" "$expected_ca_fp" "${KIQ_EXTRA_TRUSTED_CA_FINGERPRINTS:-}" "$ts_path"
+}
+
+# R15: Verify actual container runtime UID/GID read access to mounted secret files
+# without ever weakening host permissions or printing secret contents.
+# Returns:
+#   0 - Container runtime user confirmed read access to all required mounted secrets
+#   1 - Missing or container-unreadable secret file (FATAL)
+#   3 - Selected Kafka image not locally cached or Docker unavailable (BLOCKED/UNKNOWN)
+kiq_sec_verify_container_secret_access() {
+    local secrets_dir="$1"
+    local kafka_image="confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION:-8.2.5}"
+    local node
+
+    for node in kafka-controller-1 kafka-1; do
+        local node_dir="${secrets_dir}/nodes/${node}"
+        if [ ! -d "$node_dir" ] || [ -L "$node_dir" ]; then
+            kiq_log_err "Container secret access check failed: node secrets dir missing or symlinked (${node_dir})"
+            return 1
+        fi
+        local req_files="kafka.keystore.p12 kafka.truststore.p12 keystore_creds key_creds truststore_creds bootstrap-scram.args"
+        if [ "$node" = "kafka-controller-1" ]; then
+            req_files="${req_files} controller-admin.properties"
+        else
+            req_files="${req_files} broker_jaas.conf broker-admin.properties readiness-client.properties"
+        fi
+
+        if [ -n "${KIQ_SEC_CONTAINER_ACCESS_CMD:-}" ]; then
+            local hook_rc=0
+            "$KIQ_SEC_CONTAINER_ACCESS_CMD" "$node" "$node_dir" "$req_files" || hook_rc=$?
+            if [ "$hook_rc" -ne 0 ]; then
+                return "$hook_rc"
+            fi
+            continue
+        fi
+
+        # Check if selected image is locally cached before attempting container mount probe
+        if ! kiq_docker_timeout "${COMMAND_TIMEOUT_SECONDS:-15}" image inspect "$kafka_image" >/dev/null 2>&1; then
+            kiq_log_warn "Container secret read-access check BLOCKED: image '${kafka_image}' is not cached locally"
+            return 3
+        fi
+
+        local probe_out="" probe_rc=0
+        probe_out="$(kiq_docker_timeout "${COMMAND_TIMEOUT_SECONDS:-15}" run --rm \
+            --entrypoint sh \
+            -v "${node_dir}:/etc/kafka/secrets:ro" \
+            "$kafka_image" \
+            -c '
+set -eu
+uid_info="$(id -u):$(id -g)"
+for f in '"${req_files}"'; do
+    p="/etc/kafka/secrets/${f}"
+    if [ ! -f "$p" ]; then
+        printf "MISSING_SECRET:%s (container_uid_gid=%s)\n" "$f" "$uid_info" >&2
+        exit 1
+    fi
+    if [ ! -r "$p" ] || ! head -c 1 "$p" >/dev/null 2>&1; then
+        printf "UNREADABLE_SECRET:%s (container_uid_gid=%s; adjust host UID/GID or 0640 group ownership without making secrets world-readable)\n" "$f" "$uid_info" >&2
+        exit 1
+    fi
+    if [ ! -s "$p" ]; then
+        printf "EMPTY_SECRET:%s (container_uid_gid=%s)\n" "$f" "$uid_info" >&2
+        exit 1
+    fi
+done
+printf "OK:%s\n" "$uid_info"
+' 2>&1)" || probe_rc=$?
+        if [ "$probe_rc" -ne 0 ]; then
+            kiq_log_err "Container runtime secret access check FAILED for '${node}': $(printf "%s" "$probe_out" | kiq_sec_redact_stream)"
+            return 1
+        fi
+    done
+    return 0
+}
+
 # Validate CA certificate + CA private key correspondence, CA:TRUE, and minimum lifetime (R04, R07)
 kiq_sec_validate_ca_pair() {
     local ca_crt="$1"
@@ -1144,26 +1275,18 @@ for kind, val in required:
             return 1
         fi
 
-        # 8. R07: Validate actual PKCS12 truststore password & CA certificate fingerprint
-        local ts_certs_pem="" ts_fp=""
-        if ! ts_certs_pem="$(openssl pkcs12 -in "$ts" -passin "file:${ts_creds}" -nokeys 2>/dev/null)" || [ -z "$ts_certs_pem" ]; then
-            kiq_log_err "Failed to open PKCS12 truststore '${ts}' with credentials '${ts_creds}'"
-            return 1
-        fi
-        ts_fp="$(printf "%s\n" "$ts_certs_pem" | openssl x509 -noout -fingerprint -sha256 2>/dev/null | awk -F= '{print $2}')"
-        if [ -z "$ts_fp" ] || [ "$ts_fp" != "$ca_fp" ]; then
-            kiq_log_err "PKCS12 truststore '${ts}' CA fingerprint (${ts_fp:-empty}) does not match environment CA '${ca_crt}' (${ca_fp})"
-            return 1
-        fi
+        # 8. R07 + R15: Validate complete PKCS12 truststore anchor inventory (exact CA only, zero unexpected CAs)
+        kiq_sec_validate_truststore_anchors "$ts" "$ts_creds" "$ca_fp" || return 1
     done
 
-    # 9. Verify required server & client secret files exist with restrictive permissions (R07)
+    # 9. Verify required server & client secret files + shared client truststore anchor inventory (R07, R15)
     kiq_sec_assert_safe_path "${secrets_dir}/credentials/principals.secret.json" "$secrets_dir" || return 1
     kiq_sec_assert_permissions "${secrets_dir}/credentials/principals.secret.json" "file" || return 1
     kiq_sec_assert_safe_path "${secrets_dir}/credentials/store.pass" "$secrets_dir" || return 1
     kiq_sec_assert_permissions "${secrets_dir}/credentials/store.pass" "file" || return 1
     kiq_sec_assert_safe_path "${secrets_dir}/clients/truststore.p12" "$secrets_dir" || return 1
     kiq_sec_assert_permissions "${secrets_dir}/clients/truststore.p12" "file" || return 1
+    kiq_sec_validate_truststore_anchors "${secrets_dir}/clients/truststore.p12" "${secrets_dir}/credentials/store.pass" "$ca_fp" || return 1
 
     local ctrl brk
     for ctrl in kafka-controller-1 kafka-controller-2 kafka-controller-3; do

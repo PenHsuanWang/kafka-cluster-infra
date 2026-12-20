@@ -8,6 +8,15 @@
 #
 # Guarantees:
 #   - ZERO secrets ever persisted in environment manifests.
+#   - Immutable fields once created: environment_id, environment_name,
+#     runtime_mode, compose_project, docker_daemon_id, repo_root, security_mode,
+#     fault_policy, network_name, volume_keys, subnet, cluster_id (once set).
+#   - Explicitly controlled mutable fields: state (initializing -> initialized
+#     only), updated_at_utc, and published_ports ONLY via the explicitly
+#     validated kiq_env_update_ports_manifest procedure (never silent drift).
+#   - Rejects initialized KRaft manifests with empty or malformed Cluster IDs.
+#   - Compares complete expected published-port inventory (external + auxiliary
+#     when applicable) against persisted manifest inventory before mutation.
 #   - Rejects relabeling an existing environment (e.g., integration -> resilience-lab)
 #     via shell overrides.
 #   - Rejects silently downgrading an established sasl_ssl environment to plaintext
@@ -42,16 +51,26 @@ kiq_env_manifest_file() {
     printf "%s/%s.json\n" "$(kiq_env_manifest_dir "$daemon_id")" "$project"
 }
 
+# Helper: compute the exact effective expected published port list for current config (R13)
+kiq_env_expected_published_ports() {
+    local ports="${EXTERNAL_KAFKA_1_PORT} ${EXTERNAL_KAFKA_2_PORT} ${EXTERNAL_KAFKA_3_PORT}"
+    if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "plaintext" ]; then
+        ports="${ports} ${KAFKA_1_JMX_HOST_PORT} ${KAFKA_2_JMX_HOST_PORT} ${KAFKA_3_JMX_HOST_PORT} ${KAFKA_UI_HOST_PORT} ${JMX_EXPORTER_HOST_PORT}"
+    fi
+    printf "%s\n" "$ports"
+}
+
 # Validate an existing environment manifest against active runtime configuration.
 # Rejects: malformed JSON, unreadable/non-regular/symlinked file, invalid state,
 # foreign daemon_id, foreign project, foreign repo_root, foreign runtime_mode,
 # environment_name relabeling, security_mode downgrade/mismatch, fault_policy
-# mismatch, resource inventory mismatch (network_name, volume_keys, subnet),
-# or Cluster ID mismatch (EU06, EU07, EU08, R03).
+# mismatch, resource inventory mismatch (network_name, volume_keys, subnet,
+# complete published_ports), or missing/malformed/mismatched Cluster ID (R03, R13).
 kiq_env_validate_manifest() {
     local manifest_file="$1"
     local daemon_id="$2"
     local expected_cluster_id="${3:-}"
+    local ignore_port_drift="${4:-false}"
 
     if [ ! -e "$manifest_file" ] && [ ! -L "$manifest_file" ]; then
         kiq_log_err "Environment manifest missing: ${manifest_file}"
@@ -63,15 +82,17 @@ kiq_env_validate_manifest() {
     fi
 
     local env_label="${ENVIRONMENT:-default}"
-    local exp_net=""
+    local exp_net="" exp_ports=""
     exp_net="$(kiq_project_network_name)"
+    exp_ports="$(kiq_env_expected_published_ports)"
     python3 -c '
-import json, sys
+import json, re, sys
 
 (
     path, exp_daemon, exp_proj, exp_root, exp_rt,
-    exp_env, exp_sec, exp_fp, exp_cid, exp_net, exp_vol_keys_s, exp_subnet
-) = sys.argv[1:13]
+    exp_env, exp_sec, exp_fp, exp_cid, exp_net, exp_vol_keys_s,
+    exp_subnet, exp_ports_s, ignore_ports
+) = sys.argv[1:15]
 
 try:
     with open(path) as f:
@@ -130,7 +151,7 @@ if exp_env and exp_env != "default" and exp_fp and rec_fp != exp_fp:
     print(f"Fault policy mismatch/relabeling rejected: manifest has {rec_fp!r}, requested {exp_fp!r}", file=sys.stderr)
     sys.exit(1)
 
-# R03: Validate resource inventories (network_name, volume_keys, published_ports, subnet)
+# R03 + R13: Validate complete resource inventories (network_name, volume_keys, published_ports, subnet)
 rec_net = d.get("network_name")
 if not isinstance(rec_net, str) or rec_net != exp_net:
     print(f"Network ownership mismatch in environment manifest: expected {exp_net!r}, found {rec_net!r}", file=sys.stderr)
@@ -143,8 +164,12 @@ if not isinstance(rec_vkeys, list) or sorted(str(v) for v in rec_vkeys) != exp_v
     sys.exit(1)
 
 rec_ports = d.get("published_ports")
-if not isinstance(rec_ports, list) or not all(isinstance(p, int) and 1 <= p <= 65535 for p in rec_ports):
+if not isinstance(rec_ports, list) or not rec_ports or not all(isinstance(p, int) and 1 <= p <= 65535 for p in rec_ports):
     print(f"Invalid published_ports inventory in environment manifest: {rec_ports!r}", file=sys.stderr)
+    sys.exit(1)
+exp_ports_sorted = sorted(set(int(p) for p in exp_ports_s.split() if p.isdigit()))
+if ignore_ports != "true" and sorted(set(rec_ports)) != exp_ports_sorted:
+    print(f"Published port inventory drift rejected: manifest has {sorted(set(rec_ports))}, active config resolves {exp_ports_sorted}", file=sys.stderr)
     sys.exit(1)
 
 rec_subnet = d.get("subnet")
@@ -155,13 +180,32 @@ if exp_subnet and rec_subnet != exp_subnet:
     print(f"Subnet mismatch in environment manifest: manifest has {rec_subnet!r}, requested {exp_subnet!r}", file=sys.stderr)
     sys.exit(1)
 
-rec_cid = d.get("cluster_id") or ""
-if exp_cid and rec_cid and rec_cid != exp_cid:
-    print(f"Foreign Cluster ID rejected: manifest expects {rec_cid!r}, observed/requested {exp_cid!r}", file=sys.stderr)
-    sys.exit(1)
+# R13: Validate Cluster ID format and non-empty presence for initialized KRaft manifests
+cid_re = re.compile(r"^[A-Za-z0-9_-]{22}$")
+banned_cid = "MkU3OEVBNTcwNTJENDM2Qk"
+rec_cid = (d.get("cluster_id") or "").strip()
+if found_rt == "kraft":
+    if state == "initialized":
+        if not rec_cid:
+            print(f"Initialized KRaft environment manifest missing required cluster_id ({path})", file=sys.stderr)
+            sys.exit(1)
+    if rec_cid:
+        if not cid_re.match(rec_cid) or rec_cid == banned_cid:
+            print(f"Malformed KRaft cluster_id in environment manifest: {rec_cid!r} ({path})", file=sys.stderr)
+            sys.exit(1)
+if exp_cid:
+    if found_rt == "kraft" and (not cid_re.match(exp_cid) or exp_cid == banned_cid):
+        print(f"Malformed expected/observed KRaft cluster_id: {exp_cid!r}", file=sys.stderr)
+        sys.exit(1)
+    if state == "initialized" and not rec_cid:
+        print(f"Initialized environment manifest lacks cluster_id to compare against {exp_cid!r}", file=sys.stderr)
+        sys.exit(1)
+    if rec_cid and rec_cid != exp_cid:
+        print(f"Foreign Cluster ID rejected: manifest expects {rec_cid!r}, observed/requested {exp_cid!r}", file=sys.stderr)
+        sys.exit(1)
 ' "$manifest_file" "$daemon_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT" "$KAFKA_RUNTIME" \
   "$env_label" "$KAFKA_SECURITY_MODE" "$ENVIRONMENT_FAULT_POLICY" "$expected_cluster_id" \
-  "$exp_net" "$KIQ_EXPECTED_VOLUME_KEYS" "${SUBNET:-}"
+  "$exp_net" "$KIQ_EXPECTED_VOLUME_KEYS" "${SUBNET:-}" "$exp_ports" "$ignore_port_drift"
 }
 
 # Check for cross-environment subnet or published port collisions across ALL sibling
@@ -357,6 +401,10 @@ if k.get("docker_daemon_id") != exp_daemon or k.get("project") != exp_proj or k.
     sys.exit(1)
 m_cid = (m.get("cluster_id") or "").strip()
 k_cid = (k.get("cluster_id") or "").strip()
+if m.get("state") == "initialized":
+    if not m_cid or not k_cid:
+        print(f"KRaft identity consistency failed: initialized environment requires non-empty cluster_id in both manifest ({m_cid!r}) and KRaft identity ({k_cid!r})", file=sys.stderr)
+        sys.exit(1)
 if m_cid and k_cid and m_cid != k_cid:
     print(f"Foreign Cluster ID rejected before startup: manifest cluster_id={m_cid!r} != KRaft identity cluster_id={k_cid!r}", file=sys.stderr)
     sys.exit(1)
@@ -518,6 +566,36 @@ with os.fdopen(fd, "w") as f:
     os.fsync(f.fileno())
 os.replace(tmp_path, path)
 ' "$manifest_file" "$cluster_id" "$new_state"
+}
+
+# R13: Explicitly authorized published-port manifest update procedure.
+# Validates all immutable identity fields (daemon, project, checkout, runtime,
+# environment_name, security_mode, subnet, network, volumes, cluster_id) AND
+# checks cross-environment port collisions before atomically updating published_ports.
+kiq_env_update_ports_manifest() {
+    local daemon_id="$1"
+    local manifest_file
+    manifest_file="$(kiq_env_manifest_file "$daemon_id" "$COMPOSE_PROJECT_NAME")"
+    kiq_env_validate_manifest "$manifest_file" "$daemon_id" "" "true" || return 1
+    kiq_env_check_cross_env_collisions "$daemon_id" "$COMPOSE_PROJECT_NAME" || return 1
+    local new_ports
+    new_ports="$(kiq_env_expected_published_ports)"
+    python3 -c '
+import json, os, sys, time
+path, ports_s = sys.argv[1:3]
+with open(path) as f:
+    d = json.load(f)
+d["published_ports"] = sorted(set(int(p) for p in ports_s.split() if p.isdigit()))
+d["updated_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+tmp_path = f"{path}.tmp.{os.getpid()}"
+fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp_path, path)
+' "$manifest_file" "$new_ports"
 }
 
 # Pre-mutation purge check & post-purge removal of environment manifest

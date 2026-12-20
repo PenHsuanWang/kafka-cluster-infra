@@ -667,6 +667,18 @@ if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
                 if ! pf_sec_err="$(kiq_sec_validate_environment_security "$pf_sec_dir" "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME" 2>&1)"; then
                     record_check "security_material" "FATAL" "Existing environment security material failed validation: $(printf "%s" "$pf_sec_err" | head -n 1)"
                     sec_check_ok=false
+                else
+                    # R15: Verify actual container runtime UID/GID secret read access when image is available
+                    c_acc_out="" c_acc_rc=0
+                    c_acc_out="$(kiq_sec_verify_container_secret_access "$pf_sec_dir" 2>&1)" || c_acc_rc=$?
+                    if [ "$c_acc_rc" -eq 0 ]; then
+                        record_check "container_secret_access" "PASS" "Container runtime user confirmed read access to mounted secret files"
+                    elif [ "$c_acc_rc" -eq 3 ]; then
+                        record_check "container_secret_access" "UNKNOWN" "Container runtime secret read-access check BLOCKED (image not locally cached)"
+                    else
+                        record_check "container_secret_access" "FATAL" "Container runtime cannot read mounted secret files: $(printf "%s" "$c_acc_out" | head -n 1)"
+                        sec_check_ok=false
+                    fi
                 fi
             elif kiq_sec_is_environment_initialized "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME"; then
                 record_check "security_material" "FATAL" "Initialized secure environment '${COMPOSE_PROJECT_NAME}' is missing security material at '${pf_sec_dir}' (refusing silent CA regeneration)"
