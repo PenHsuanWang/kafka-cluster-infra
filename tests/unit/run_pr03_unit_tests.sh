@@ -436,6 +436,8 @@ fi
 EU25_DIR="${TMP_BASE}/eu25"
 EU25_LOG="${EU25_DIR}/docker.log"
 mkdir -p "$EU25_DIR"
+: > "${EU25_DIR}/users.txt"
+: > "${EU25_DIR}/acls.txt"
 make_mock_bin "$EU25_DIR" "docker" '
 printf "%s\n" "$*" >> "'"${EU25_LOG}"'"
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
@@ -448,16 +450,57 @@ if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi
 if [ "$1" = "compose" ]; then
     case "$*" in
         *"kafka-configs"*"--describe"*"--entity-type users"*)
-            if [ -f "'"${EU25_DIR}"'/users_seeded" ]; then
-                for u in kiq-operator kiq-readiness kiq-monitor app-a-producer app-a-consumer app-b-producer app-b-consumer; do
-                    printf "SCRAM credential configs for user-principal \x27%s\x27 are SCRAM-SHA-512=iterations=8192\n" "$u"
-                done
-            fi
+            while IFS= read -r u; do
+                [ -z "$u" ] && continue
+                printf "SCRAM credential configs for user-principal \x27%s\x27 are SCRAM-SHA-512=iterations=8192\n" "$u"
+            done < "'"${EU25_DIR}"'/users.txt"
             exit 0 ;;
         *"kafka-configs"*"--alter"*)
-            touch "'"${EU25_DIR}"'/users_seeded"
+            cat >/dev/null || true
+            u="$(printf "%s\n" "$@" | awk "\$0==\"--entity-name\"{getline; print; exit}")"
+            grep -qx "$u" "'"${EU25_DIR}"'/users.txt" || printf "%s\n" "$u" >> "'"${EU25_DIR}"'/users.txt"
             exit 0 ;;
-        *"kafka-acls"*"--add"*) exit 0 ;;
+        *"kafka-acls"*"--list"*)
+            python3 -c '\''
+import sys
+from collections import defaultdict
+by_res = defaultdict(list)
+with open(sys.argv[1]) as f:
+    for line in f:
+        line = line.strip()
+        if not line: continue
+        p, rt, rn, pt, op, host, perm = line.split("|")
+        by_res[(rt, rn, pt)].append((p, host, op, perm))
+for (rt, rn, pt), items in sorted(by_res.items()):
+    print(f"Current ACLs for resource `ResourcePattern(resourceType={rt}, name={rn}, patternType={pt})`:")
+    for p, host, op, perm in sorted(set(items)):
+        print(f" \t(principal={p}, host={host}, operation={op}, permissionType={perm})")
+'\'' "'"${EU25_DIR}"'/acls.txt"
+            exit 0 ;;
+        *"kafka-acls"*"--add"*)
+            python3 -c '\''
+import sys
+args = sys.argv[2:]
+acl_file = sys.argv[1]
+def g(flag, default=""): return args[args.index(flag)+1] if flag in args else default
+p = g("--allow-principal") or g("--deny-principal")
+perm = "ALLOW" if "--allow-principal" in args else "DENY"
+host = g("--allow-host") or g("--deny-host") or "*"
+op_map = {"Read":"READ","Write":"WRITE","Create":"CREATE","Delete":"DELETE","Alter":"ALTER","Describe":"DESCRIBE","DescribeConfigs":"DESCRIBE_CONFIGS","AlterConfigs":"ALTER_CONFIGS","IdempotentWrite":"IDEMPOTENT_WRITE","All":"ALL"}
+op = op_map.get(g("--operation"), g("--operation").upper())
+pt = g("--resource-pattern-type", "literal").upper()
+if "--cluster" in args: rt, rn = "CLUSTER", "kafka-cluster"
+elif "--topic" in args: rt, rn = "TOPIC", g("--topic")
+elif "--group" in args: rt, rn = "GROUP", g("--group")
+elif "--transactional-id" in args: rt, rn = "TRANSACTIONAL_ID", g("--transactional-id")
+else: sys.exit(1)
+row = f"{p}|{rt}|{rn}|{pt}|{op}|{host}|{perm}"
+with open(acl_file) as f: lines = [l.strip() for l in f if l.strip()]
+if row not in lines: lines.append(row)
+with open(acl_file, "w") as f:
+    for l in lines: f.write(l + "\n")
+'\'' "'"${EU25_DIR}"'/acls.txt" "$@"
+            exit 0 ;;
     esac
 fi
 exit 0
