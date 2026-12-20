@@ -74,6 +74,7 @@ fi
 SEC_PROJECT="kiq-pr03-sec-${RUN_ID}"
 SEC_ATTEMPTED=false
 SEC_PURGED=false
+SEC_MANIFEST_CREATED=false
 DAEMON_ID=""
 SEC_RUN_MANIFEST=""
 MANIFEST_DIR="${KIQ_STATE_DIR:-${HOME}/.kiq}/runs"
@@ -122,25 +123,7 @@ check_disposable_project_clean() {
 
 write_disposable_run_manifest() {
     local manifest_path="$1" proj="$2" did="$3"
-    mkdir -p -m 0700 "$(dirname "$manifest_path")"
-    python3 -c '
-import json, os, sys, time
-path, run_id, proj, did, root = sys.argv[1:6]
-rec = {
-    "schema_version": 1,
-    "run_id": run_id,
-    "project": proj,
-    "docker_daemon_id": did,
-    "repo_root": root,
-    "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-}
-fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-with os.fdopen(fd, "w") as f:
-    json.dump(rec, f, indent=2)
-    f.write("\n")
-    f.flush()
-    os.fsync(f.fileno())
-' "$manifest_path" "$RUN_ID" "$proj" "$did" "$REPO_ROOT"
+    kiq_write_run_manifest "$manifest_path" "$RUN_ID" "$proj" "$did" "kraft"
 }
 
 finalize_run() {
@@ -162,8 +145,8 @@ finalize_run() {
     fi
 
     if [ "$SEC_ATTEMPTED" = "true" ] && [ "$SEC_PURGED" != "true" ]; then
-        if [ -z "$SEC_RUN_MANIFEST" ] || [ ! -f "$SEC_RUN_MANIFEST" ]; then
-            kiq_log_err "CLEANUP FAILURE: refusing to purge '${SEC_PROJECT}' without verified current-run manifest"
+        if [ "$SEC_MANIFEST_CREATED" != "true" ] || [ -z "$SEC_RUN_MANIFEST" ] || [ ! -f "$SEC_RUN_MANIFEST" ]; then
+            kiq_log_err "CLEANUP FAILURE: refusing to purge '${SEC_PROJECT}' without verified current-run-owned manifest"
             CLEANUP_FAILED=true
         else
             local p_out="" p_rc=0
@@ -179,11 +162,20 @@ finalize_run() {
                 CLEANUP_FAILED=true
             else
                 SEC_PURGED=true
-                rm -f "$SEC_RUN_MANIFEST"
+                if ! kiq_remove_owned_run_manifest "$SEC_RUN_MANIFEST" "$RUN_ID" "$SEC_PROJECT" "kraft"; then
+                    kiq_log_err "CLEANUP FAILURE: purge succeeded for '${SEC_PROJECT}', but owned manifest removal failed (${SEC_RUN_MANIFEST})"
+                    CLEANUP_FAILED=true
+                else
+                    SEC_MANIFEST_CREATED=false
+                fi
             fi
         fi
-    elif [ -n "$SEC_RUN_MANIFEST" ] && [ -f "$SEC_RUN_MANIFEST" ] && [ "$CLEANUP_FAILED" != "true" ]; then
-        rm -f "$SEC_RUN_MANIFEST"
+    elif [ "$SEC_MANIFEST_CREATED" = "true" ] && [ "$CLEANUP_FAILED" != "true" ]; then
+        if ! kiq_remove_owned_run_manifest "$SEC_RUN_MANIFEST" "$RUN_ID" "$SEC_PROJECT" "kraft"; then
+            CLEANUP_FAILED=true
+        else
+            SEC_MANIFEST_CREATED=false
+        fi
     fi
 
     local tid
@@ -261,8 +253,11 @@ if [ "$pre_rc" -ne 0 ]; then
     exit 3
 fi
 
-# R05: Create daemon+project-bound run manifest & mark attempted BEFORE invoking start-cluster.sh
-write_disposable_run_manifest "$SEC_RUN_MANIFEST" "$SEC_PROJECT" "$DAEMON_ID"
+# R05, R10, R11: Exclusively create & verify daemon+project-bound run manifest BEFORE any mutation
+if ! write_disposable_run_manifest "$SEC_RUN_MANIFEST" "$SEC_PROJECT" "$DAEMON_ID"; then
+    exit 2
+fi
+SEC_MANIFEST_CREATED=true
 SEC_ATTEMPTED=true
 
 if ! ENVIRONMENT=resilience-lab PROFILE=local-dev COMPOSE_PROJECT_NAME="$SEC_PROJECT" SUBNET="172.30.30.0/24" \

@@ -1449,6 +1449,111 @@ if actual_rt is not None and actual_rt != exp_runtime:
 ' "$manifest_path" "$expected_run_id" "$COMPOSE_PROJECT_NAME" "$KIQ_REPO_ROOT" "$current_daemon_id" "${KAFKA_RUNTIME:-zookeeper}"
 }
 
+# Authoritative shared run-manifest writer (R10, R11):
+# Exclusively creates (O_CREAT|O_EXCL, mode 0600) a daemon-bound, project-bound
+# run ownership manifest conforming to kiq_verify_run_manifest(), then immediately
+# validates the newly written file with kiq_verify_run_manifest() before returning.
+kiq_write_run_manifest() {
+    local manifest_path="$1"
+    local run_id="$2"
+    local project="$3"
+    local daemon_id="$4"
+    local runtime_mode="${5:-${KAFKA_RUNTIME:-kraft}}"
+
+    if [ -z "$manifest_path" ] || [ -z "$run_id" ] || [ -z "$project" ] || [ -z "$daemon_id" ]; then
+        kiq_log_err "kiq_write_run_manifest requires manifest_path, run_id, project, and daemon_id"
+        return 1
+    fi
+    if [ -L "$manifest_path" ] || [ -e "$manifest_path" ]; then
+        kiq_log_err "Refusing to overwrite pre-existing run manifest: ${manifest_path}"
+        return 1
+    fi
+    if ! mkdir -p -m 0700 "$(dirname "$manifest_path")" 2>/dev/null; then
+        kiq_log_err "Failed to create run manifest directory for '${manifest_path}'"
+        return 1
+    fi
+
+    if ! python3 -c '
+import json, os, sys, time
+path, run_id, proj, did, root, rt_mode, pid_s = sys.argv[1:8]
+rec = {
+    "schema_version": 1,
+    "owned_by_current_run": True,
+    "run_id": run_id,
+    "project": proj,
+    "repo_root": root,
+    "docker_daemon_id": did,
+    "runtime_mode": rt_mode,
+    "pid": int(pid_s),
+    "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}
+try:
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+except FileExistsError:
+    print(f"Run manifest collision (FileExistsError): {path}", file=sys.stderr)
+    sys.exit(1)
+except OSError as exc:
+    print(f"Failed to create run manifest ({path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(rec, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+except OSError as exc:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    print(f"Failed to write run manifest ({path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+' "$manifest_path" "$run_id" "$project" "$daemon_id" "$KIQ_REPO_ROOT" "$runtime_mode" "$$"; then
+        return 1
+    fi
+
+    # Immediately validate newly written manifest through the authoritative verifier (R10)
+    if ! COMPOSE_PROJECT_NAME="$project" KAFKA_RUNTIME="$runtime_mode" \
+        kiq_verify_run_manifest "$manifest_path" "$run_id"; then
+        kiq_log_err "Newly written run manifest failed kiq_verify_run_manifest validation: ${manifest_path}"
+        rm -f "$manifest_path" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# Remove a run manifest ONLY after verifying current-run identity & daemon binding (R11).
+# Never removes a pre-existing, foreign, symlinked, or ambiguously owned manifest,
+# and explicitly propagates removal failures.
+kiq_remove_owned_run_manifest() {
+    local manifest_path="$1"
+    local expected_run_id="$2"
+    local project="$3"
+    local runtime_mode="${4:-${KAFKA_RUNTIME:-kraft}}"
+
+    if [ -z "$manifest_path" ] || [ -z "$expected_run_id" ] || [ -z "$project" ]; then
+        kiq_log_err "kiq_remove_owned_run_manifest requires manifest_path, expected_run_id, and project"
+        return 1
+    fi
+    if [ ! -e "$manifest_path" ] && [ ! -L "$manifest_path" ]; then
+        return 0
+    fi
+    if [ -L "$manifest_path" ] || [ ! -f "$manifest_path" ]; then
+        kiq_log_err "Refusing to remove non-regular or symlinked run manifest: ${manifest_path}"
+        return 1
+    fi
+    if ! COMPOSE_PROJECT_NAME="$project" KAFKA_RUNTIME="$runtime_mode" \
+        kiq_verify_run_manifest "$manifest_path" "$expected_run_id"; then
+        kiq_log_err "Refusing to remove unverified or foreign run manifest: ${manifest_path}"
+        return 1
+    fi
+    if ! rm -f "$manifest_path" 2>/dev/null || [ -e "$manifest_path" ] || [ -L "$manifest_path" ]; then
+        kiq_log_err "Failed to remove owned run manifest '${manifest_path}' (residual manifest remains)"
+        return 1
+    fi
+    return 0
+}
+
 # Verify a single volume is strictly owned by this project and runtime mode (R03, WP02.9)
 kiq_is_owned_volume() {
     local vol="$1"

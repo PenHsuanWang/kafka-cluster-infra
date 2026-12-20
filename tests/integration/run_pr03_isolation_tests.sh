@@ -80,6 +80,8 @@ INT_ATTEMPTED=false
 LAB_ATTEMPTED=false
 INT_PURGED=false
 LAB_PURGED=false
+INT_MANIFEST_CREATED=false
+LAB_MANIFEST_CREATED=false
 DAEMON_ID=""
 INT_RUN_MANIFEST=""
 LAB_RUN_MANIFEST=""
@@ -158,25 +160,7 @@ write_disposable_run_manifest() {
     local manifest_path="$1"
     local proj="$2"
     local did="$3"
-    mkdir -p -m 0700 "$(dirname "$manifest_path")"
-    python3 -c '
-import json, os, sys, time
-path, run_id, proj, did, root = sys.argv[1:6]
-rec = {
-    "schema_version": 1,
-    "run_id": run_id,
-    "project": proj,
-    "docker_daemon_id": did,
-    "repo_root": root,
-    "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-}
-fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-with os.fdopen(fd, "w") as f:
-    json.dump(rec, f, indent=2)
-    f.write("\n")
-    f.flush()
-    os.fsync(f.fileno())
-' "$manifest_path" "$RUN_ID" "$proj" "$did" "$REPO_ROOT"
+    kiq_write_run_manifest "$manifest_path" "$RUN_ID" "$proj" "$did" "kraft"
 }
 
 capture_diagnostics() {
@@ -191,11 +175,12 @@ cleanup_disposable_project() {
     local env_name="$1"
     local proj="$2"
     local manifest_path="$3"
-    local subnet_val="$4"
-    local p1="$5" p2="$6" p3="$7"
+    local manifest_owned="$4"
+    local subnet_val="$5"
+    local p1="$6" p2="$7" p3="$8"
 
-    if [ -z "$manifest_path" ] || [ ! -f "$manifest_path" ]; then
-        kiq_log_err "CLEANUP FAILURE: refusing to purge '${proj}' without verified current-run manifest"
+    if [ "$manifest_owned" != "true" ] || [ -z "$manifest_path" ] || [ ! -f "$manifest_path" ]; then
+        kiq_log_err "CLEANUP FAILURE: refusing to purge '${proj}' without verified current-run-owned manifest"
         CLEANUP_FAILED=true
         return 1
     fi
@@ -212,7 +197,11 @@ cleanup_disposable_project() {
         CLEANUP_FAILED=true
         return 1
     fi
-    rm -f "$manifest_path"
+    if ! kiq_remove_owned_run_manifest "$manifest_path" "$RUN_ID" "$proj" "kraft"; then
+        kiq_log_err "CLEANUP FAILURE: purge succeeded for '${proj}', but owned manifest removal failed (${manifest_path})"
+        CLEANUP_FAILED=true
+        return 1
+    fi
     return 0
 }
 
@@ -235,17 +224,31 @@ finalize_run() {
     fi
 
     if [ "$LAB_ATTEMPTED" = "true" ] && [ "$LAB_PURGED" != "true" ]; then
-        cleanup_disposable_project "resilience-lab" "$LAB_PROJECT" "$LAB_RUN_MANIFEST" \
-            "172.30.20.0/24" 29192 29193 29194 && LAB_PURGED=true
-    elif [ -n "$LAB_RUN_MANIFEST" ] && [ -f "$LAB_RUN_MANIFEST" ] && [ "$CLEANUP_FAILED" != "true" ]; then
-        rm -f "$LAB_RUN_MANIFEST"
+        if cleanup_disposable_project "resilience-lab" "$LAB_PROJECT" "$LAB_RUN_MANIFEST" "$LAB_MANIFEST_CREATED" \
+            "172.30.20.0/24" 29192 29193 29194; then
+            LAB_PURGED=true
+            LAB_MANIFEST_CREATED=false
+        fi
+    elif [ "$LAB_MANIFEST_CREATED" = "true" ] && [ "$CLEANUP_FAILED" != "true" ]; then
+        if ! kiq_remove_owned_run_manifest "$LAB_RUN_MANIFEST" "$RUN_ID" "$LAB_PROJECT" "kraft"; then
+            CLEANUP_FAILED=true
+        else
+            LAB_MANIFEST_CREATED=false
+        fi
     fi
 
     if [ "$INT_ATTEMPTED" = "true" ] && [ "$INT_PURGED" != "true" ]; then
-        cleanup_disposable_project "integration" "$INT_PROJECT" "$INT_RUN_MANIFEST" \
-            "172.30.10.0/24" 19192 19193 19194 && INT_PURGED=true
-    elif [ -n "$INT_RUN_MANIFEST" ] && [ -f "$INT_RUN_MANIFEST" ] && [ "$CLEANUP_FAILED" != "true" ]; then
-        rm -f "$INT_RUN_MANIFEST"
+        if cleanup_disposable_project "integration" "$INT_PROJECT" "$INT_RUN_MANIFEST" "$INT_MANIFEST_CREATED" \
+            "172.30.10.0/24" 19192 19193 19194; then
+            INT_PURGED=true
+            INT_MANIFEST_CREATED=false
+        fi
+    elif [ "$INT_MANIFEST_CREATED" = "true" ] && [ "$CLEANUP_FAILED" != "true" ]; then
+        if ! kiq_remove_owned_run_manifest "$INT_RUN_MANIFEST" "$RUN_ID" "$INT_PROJECT" "kraft"; then
+            CLEANUP_FAILED=true
+        else
+            INT_MANIFEST_CREATED=false
+        fi
     fi
 
     local tid
@@ -339,9 +342,17 @@ if [ "$daemon_ram_mib" -lt 18432 ]; then
     exit 3
 fi
 
-# R05: Persist daemon+project-bound run manifests BEFORE any mutation
-write_disposable_run_manifest "$INT_RUN_MANIFEST" "$INT_PROJECT" "$DAEMON_ID"
-write_disposable_run_manifest "$LAB_RUN_MANIFEST" "$LAB_PROJECT" "$DAEMON_ID"
+# R05, R10, R11: Exclusively create & verify daemon+project-bound run manifests BEFORE any mutation.
+# Ownership flags are set ONLY after successful exclusive creation so pre-existing/foreign manifests
+# can NEVER be deleted by finalization.
+if ! write_disposable_run_manifest "$INT_RUN_MANIFEST" "$INT_PROJECT" "$DAEMON_ID"; then
+    exit 2
+fi
+INT_MANIFEST_CREATED=true
+if ! write_disposable_run_manifest "$LAB_RUN_MANIFEST" "$LAB_PROJECT" "$DAEMON_ID"; then
+    exit 2
+fi
+LAB_MANIFEST_CREATED=true
 
 # EI01: Start secure integration environment (mark attempted BEFORE invoking start-cluster.sh!)
 INT_ATTEMPTED=true
@@ -524,8 +535,9 @@ else
 fi
 
 # EI09 (R08): Guarded lab purge removes ONLY lab resources while preserving exact sibling integration inventory
-cleanup_disposable_project "resilience-lab" "$LAB_PROJECT" "$LAB_RUN_MANIFEST" "172.30.20.0/24" 29192 29193 29194
+cleanup_disposable_project "resilience-lab" "$LAB_PROJECT" "$LAB_RUN_MANIFEST" "$LAB_MANIFEST_CREATED" "172.30.20.0/24" 29192 29193 29194
 LAB_PURGED=true
+LAB_MANIFEST_CREATED=false
 rem_lab_c="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps -a --filter "label=com.docker.compose.project=${LAB_PROJECT}" --format '{{.ID}}' | awk 'NF{c++} END{print c+0}')"
 rem_lab_v="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" volume ls --filter "label=com.docker.compose.project=${LAB_PROJECT}" --format '{{.Name}}' | awk 'NF{c++} END{print c+0}')"
 rem_int_c="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" ps --filter "label=com.docker.compose.project=${INT_PROJECT}" --format '{{.ID}}' | awk 'NF{c++} END{print c+0}')"
