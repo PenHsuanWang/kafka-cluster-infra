@@ -84,11 +84,11 @@ Stored outside Git at `${KIQ_STATE_DIR:-~/.kiq}/environments/<docker_daemon_id>/
 }
 ```
 
-**Fail-Closed Manifest Rules:**
-- **Anti-Relabeling:** Changing `ENVIRONMENT` (e.g., `integration` -> `resilience-lab`) or `ENVIRONMENT_FAULT_POLICY` (`deny` -> `allow_authorized`) against an existing manifest is rejected before any mutation.
-- **Anti-Downgrade:** Changing `KAFKA_SECURITY_MODE` (`sasl_ssl` -> `plaintext`) or `KAFKA_RUNTIME` against an existing manifest is rejected.
-- **Daemon & Cluster Binding:** Mismatched `docker_daemon_id`, `repo_root`, or `cluster_id` fails closed.
-- **Cross-Environment Collision Detection:** Preparing an environment checks sibling manifests under the same daemon for overlapping project names, overlapping CIDR subnets, colliding published host ports, or overlapping volume names.
+**Fail-Closed Manifest Rules (R03, R13):**
+- **Immutable Identity Fields:** `environment_id`, `environment_name`, `runtime_mode`, `compose_project`, `docker_daemon_id`, `repo_root`, `security_mode`, `fault_policy`, `network_name`, `volume_keys`, `subnet`, and `cluster_id` (once established). Initialized KRaft manifests MUST carry a valid 22-character base64url `cluster_id` matching the persisted KRaft identity record.
+- **Controlled Mutable Fields:** `state` (`initializing -> initialized` only), `updated_at_utc`, and `published_ports` (compared completely against active effective external + auxiliary ports; authorized changes must use `kiq_env_update_ports_manifest` after verifying ownership and cross-environment collision checks — unauthorized port drift fails closed).
+- **Anti-Relabeling & Anti-Downgrade:** Changing `ENVIRONMENT`, `ENVIRONMENT_FAULT_POLICY`, `KAFKA_SECURITY_MODE`, or `KAFKA_RUNTIME` against an existing manifest is rejected before any mutation.
+- **Cross-Environment Collision Detection:** Preparing an environment checks ALL sibling manifests under the same daemon for overlapping project names, CIDR subnets, or published host ports, failing closed on any malformed/unreadable sibling manifest.
 - **Legacy Compatibility:** Existing legacy deployments without a PR03 environment manifest continue working through PR01/PR02 ownership checks without silent manifest adoption.
 
 ---
@@ -186,16 +186,19 @@ Every secure startup and `scripts/security-bootstrap.sh --validate` verifies:
 - Mandatory `tls-metadata.json` environment binding (`docker_daemon_id`, `compose_project`) — never skipped if absent.
 - CA certificate `CA:TRUE`, validity window, and CA certificate/private-key correspondence.
 - Exact parsed X.509 SAN token sets (eliminating substring matches such as `kafka-1` matching `kafka-10`), canonical RFC2253 DN-to-principal mapping, and trust-chain validation.
-- Actual PKCS12 keystore and truststore passwords (`keystore_creds`, `key_creds`, `truststore_creds`) and SHA-256 certificate fingerprints matching `${node}.crt` and `ca.crt`.
+- Actual PKCS12 keystore and truststore passwords (`keystore_creds`, `key_creds`, `truststore_creds`), leaf SHA-256 fingerprints, AND **complete trust-anchor enumeration** (`kiq_sec_validate_truststore_anchors`, rejecting any unexpected additional trusted CA in node or client truststores unless explicitly allowlisted via `KIQ_EXTRA_TRUSTED_CA_FINGERPRINTS`).
+- **Host-to-Container UID/GID & Mounted Secret Readability (`R15`):** `confluentinc/cp-kafka:8.2.5` executes as non-root `appuser` (UID `1000`, GID `1000`). Files must never be world-readable (`o-rwx`). On Linux hosts where host UID differs from `1000`, use `0640` with container GID ownership or matching UID `1000`. `kiq_sec_verify_container_secret_access` (called by `scripts/preflight.sh`) probes actual container readability when the Kafka image is locally cached without ever printing secret contents, returning `BLOCKED` (`UNKNOWN`) truthfully when the image is uncached.
 - Per-principal isolated client secret directories (`clients/by-principal/<principal>/`) so application containers mount ONLY their own principal's properties and truststore.
-- **CA Immutability & Staged Offline Replacement (`R04`):** Missing `ca.crt`, `ca.key`, or `secrets_dir` on an already-initialized or partially initialized environment fails closed and **never** silently regenerates a new CA or reformats Kafka storage. All mutating `security-bootstrap.sh` operations (`--init`, `--replace-certs`, `--import-dir`) acquire the shared daemon+project lifecycle lock; `--replace-certs` and `--import-dir` require offline maintenance (stopped containers) and stage + validate complete replacement material before atomic swap, preserving prior valid material on any failure. Zero-downtime live rotation is not claimed in PR03.
+- **CA Immutability & Staged Offline Replacement (`R04`, `R15`):** Missing `ca.crt`, `ca.key`, or `secrets_dir` on an already-initialized or partially initialized environment fails closed and **never** silently regenerates a new CA or reformats Kafka storage. All mutating `security-bootstrap.sh` operations (`--init`, `--replace-certs`, `--import-dir`) acquire the shared daemon+project lifecycle lock; `--replace-certs` and `--import-dir` require offline maintenance (stopped containers), stage + validate complete replacement material before atomic swap, and preserve `credentials/principals.secret.json`, `credentials/principal-state.json`, and `tls-metadata.json` ownership metadata.
 
-### Durable Principal Revocation & Exact ACL Reconciliation (R06)
+### Durable Principal State Machine & Exact ACL Reconciliation (R06, R12, R14)
 
+- All mutating `scripts/acl-bootstrap.sh` operations (`--apply`, `--revoke-user`, `--reenroll-user`) acquire the shared daemon+project lifecycle lock (supporting verified nested re-entry from `start-cluster.sh` without deadlock) and validate environment manifest & `principal-state.json` ownership/permissions BEFORE any Kafka call.
 - `scripts/acl-bootstrap.sh` provisions dynamic SCRAM-SHA-512 users via Kafka 4.2 `kafka-configs --add-config-file /dev/stdin` (`SCRAM-SHA-512=[iterations=8192,password=...]`), keeping credentials off process `argv` and redacting error streams.
-- `--revoke-user <principal>` rejects reserved infrastructure principals (`exit 2`), removes SCRAM credentials and all live ACLs fail-closed, and records the revocation in `${SECRETS_DIR}/credentials/principal-state.json` so subsequent `--apply` runs and restarts never recreate revoked users.
-- Explicit re-enrollment requires `--reenroll-user <principal> --confirm-reenroll <principal>`, rotating the principal's credential and re-applying its policy ACLs.
-- `--verify` parses exact 7-field ACL tuples (`principal`, `resourceType`, `name`, `patternType`, `operation`, `host`, `permissionType`), rejecting missing, revoked, or excessive managed permissions while preserving unrelated administrator-owned ACLs.
+- **Crash-Safe 4-State Lifecycle (`ACTIVE`, `REVOCATION_PENDING`, `REVOKED`, `REENROLLMENT_PENDING`):**
+  - `--revoke-user <principal>` rejects reserved infrastructure principals (`exit 2`), persists `REVOCATION_PENDING` BEFORE touching Kafka, deletes SCRAM & ACLs fail-closed, re-queries Kafka to confirm absence, and finalizes `REVOKED` only after verification. Interrupted revocations are reconciled idempotently by the next `--apply` without recreating credentials.
+  - `--reenroll-user <principal> --confirm-reenroll <principal>` persists `REENROLLMENT_PENDING`, rotates credentials & applies policy ACLs, verifies live Kafka SCRAM + ACLs, and finalizes `ACTIVE`. Ordinary `--apply` refuses silent activation of any `REENROLLMENT_PENDING` principal.
+- **Managed History & Mandatory Post-Apply Verification (`R14`):** `principal-state.json` tracks `managed_principals_history` and `managed_acls` so removed applications, renamed principals, and narrowed namespaces are reconciled cleanly while unrelated administrator-owned ACLs remain untouched. `kafka-acls --list` parsing fails closed on any unrecognized/malformed line, and `--apply` re-queries live Kafka SCRAM & ACL state before persisting updated state or returning `0`.
 
 ### Interrupted Security Bootstrap Recovery (Without Reformatting Cluster Data)
 

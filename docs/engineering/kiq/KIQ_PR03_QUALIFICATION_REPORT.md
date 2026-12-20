@@ -5,7 +5,7 @@
 | Dimension | Verdict |
 |---|---|
 | **Overall PR03 Qualification Verdict** | **`KIQ_PR03_IMPLEMENTED_QUALIFICATION_PENDING`** |
-| **Static, Unit & Effective Configuration (T0–T2)** | **PASS** (`T0`: 6 PASS / 0 FAIL / 1 BLOCKED [`shellcheck`]; `T1`: **260 PASS / 0 FAIL**; `T2`: **43 PASS / 0 FAIL**) |
+| **Static, Unit & Effective Configuration (T0–T2)** | **PASS** (`T0`: 6 PASS / 0 FAIL / 1 BLOCKED [`shellcheck`]; `T1`: **292 PASS / 0 FAIL**; `T2`: **43 PASS / 0 FAIL**) |
 | **Live Dual-Environment Isolation (T3: `EI01`–`EI10`)** | **BLOCKED** (`0 PASS / 0 FAIL / 10 BLOCKED`, `exit 3`, `CLEANUP_FAILED=false`) |
 | **Live Security Qualification (T4: `ES01`–`ES18`)** | **BLOCKED** (`0 PASS / 0 FAIL / 18 BLOCKED`, `exit 3`, `CLEANUP_FAILED=false`) |
 | **Inherited Live KRaft & Legacy Regression (T5: `KI`, `KN`, `IT`, `NET`)** | **BLOCKED** (`KI+KN`: `25 BLOCKED`, `exit 3`; `IT+NET`: `21 BLOCKED`, `exit 3`) |
@@ -33,15 +33,16 @@
 
 | Tier | Command | Exit Code | PASS | FAIL | BLOCKED | Notes |
 |---|---|---:|---:|---:|---:|---|
-| **T0** | `git diff --check && make test-static` | `0` | 6 | 0 | 1 | `T0.1`–`T0.6` PASS across 30 scripts & 3 Compose layers; `T0.7` ShellCheck `BLOCKED` |
+| **T0** | `git diff --check && make test-static` | `0` | 6 | 0 | 1 | `T0.1`–`T0.6` PASS across 31 scripts & 3 Compose layers; `T0.7` ShellCheck `BLOCKED` |
 | **T1 (PR01)** | `./tests/unit/run_unit_tests.sh` | `0` | 24 | 0 | 0 | `UT01`–`UT24` |
 | **T1 (PR01-FIX)** | `./tests/unit/run_review_fix_tests.sh` | `0` | 42 | 0 | 0 | `R01`–`R09` |
 | **T1 (PR01-FIX02)** | `./tests/unit/run_review_fix02_tests.sh` | `0` | 32 | 0 | 0 | `R10`–`R15` + `F01`–`F03` |
 | **T1 (PR02)** | `./tests/unit/run_kraft_unit_tests.sh` | `0` | 24 | 0 | 0 | `KU01`–`KU24` |
 | **T1 (PR02-FIX01)** | `./tests/unit/run_kraft_review_fix_tests.sh` | `0` | 36 | 0 | 0 | `KR_R01`–`KR_R08` |
 | **T1 (PR02-FIX02)** | `./tests/unit/run_kraft_review_fix02_tests.sh` | `0` | 27 | 0 | 0 | `KRF2_R09`–`R12`, `F01`–`F02` (`D01`, `D02` verified) |
-| **T1 (PR03)** | `./tests/unit/run_pr03_unit_tests.sh` | `0` | 30 | 0 | 0 | `EU01`–`EU30` |
-| **T1 (PR03-FIX01)** | `./tests/unit/run_pr03_review_fix_tests.sh` | `0` | 45 | 0 | 0 | `PR3F_R01_1`–`PR3F_R08_3` (aggregate `make test-unit`: **260 PASS, 0 FAIL**) |
+| **T1 (PR03)** | `./tests/unit/run_pr03_unit_tests.sh` | `0` | 30 | 0 | 0 | `EU01`–`EU30` (upgraded stateful `EU25`) |
+| **T1 (PR03-FIX01)** | `./tests/unit/run_pr03_review_fix_tests.sh` | `0` | 45 | 0 | 0 | `PR3F_R01_1`–`PR3F_R08_3` |
+| **T1 (PR03-FIX02)** | `./tests/unit/run_pr03_review_fix02_tests.sh` | `0` | 32 | 0 | 0 | `PR3F2_R10_1`–`PR3F2_R15_5` cross-component suite (aggregate `make test-unit`: **292 PASS, 0 FAIL**) |
 | **T2 (All)** | `make test-config` | `0` | 43 | 0 | 0 | `CT01`–`CT12` (12) + `KC01`–`KC15` (15) + `EC01`–`EC16` (16, including R02 SSL mapping & super-users) |
 | **Validate** | `KAFKA_RUNTIME=zookeeper make validate`, `KAFKA_RUNTIME=kraft make validate`, `ENVIRONMENT=integration make validate`, `ENVIRONMENT=resilience-lab make validate` | `0` | 4 | 0 | 0 | Effective Compose rendering valid across all 4 modes/environments |
 | **T3 (Live Isolation)** | `env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ./tests/integration/run_pr03_isolation_tests.sh` | `3` | 0 | 0 | 10 | `EI01`–`EI10` `BLOCKED` at preflight (`verdict=BLOCKED`, `CLEANUP_FAILED=false`) |
@@ -70,7 +71,7 @@ Every criterion below preserves the **exact original `AC03-01` through `AC03-44`
 | **AC03-02** | Explicit environment-purpose configuration | `T0.5` | `EU01`–`EU03` | `EC01` | — | — | **PASS** |
 | **AC03-03** | Runtime/resource/environment/security axes remain distinct | — | `EU02` | `EC01`, `EC16` | — | — | **PASS** |
 | **AC03-04** | Invalid combinations fail before mutation | — | `EU03`, `EU04`, `PR3F_R03_1`–`5` | `EC16` | — | — | **PASS** |
-| **AC03-05** | Environment manifest is daemon/project/cluster bound | — | `EU05`–`EU07`, `PR3F_R03_3`, `PR3F_R03_4` | — | `EI01` (BLOCKED) | — | **PASS** |
+| **AC03-05** | Environment manifest is daemon/project/cluster bound | — | `EU05`–`EU07`, `PR3F_R03_3`, `PR3F_R03_4`, `PR3F2_R13_1`–`5` | — | `EI01` (BLOCKED) | — | **PASS** |
 | **AC03-06** | Existing environment cannot be silently relabeled | — | `EU08`, `PR3F_R03_1`, `PR3F_R03_2` | — | `EI10` (BLOCKED) | — | **PASS** |
 | **AC03-07** | Persistent identity survives lifecycle operations | — | `EU05`, `PR3F_R03_6` | — | `EI08`, `ES17` (BLOCKED) | — | **BLOCKED** |
 | **AC03-08** | Legacy default behavior retained | `T0.5`, `T0.6` (`docker-compose.yml` untouched) | `EU01`, `UT01`–`UT24` | `CT01`–`CT12` | `IT01`–`IT17` (BLOCKED) | — | **BLOCKED** |
@@ -82,9 +83,9 @@ Every criterion below preserves the **exact original `AC03-01` through `AC03-44`
 | **AC03-14** | Two independent Kafka clusters run simultaneously | — | `EU30` (mock) | `EC01`–`EC04` | `EI01`, `EI02`, `EI03` (BLOCKED) | — | **BLOCKED** |
 | **AC03-15** | Cross-environment data isolation demonstrated | — | — | — | `EI05`, `EI06` (BLOCKED) | — | **BLOCKED** |
 | **AC03-16** | Lab restart does not disrupt integration data path | — | — | — | `EI07` (BLOCKED) | — | **BLOCKED** |
-| **AC03-17** | Lab purge preserves integration resources and data | — | `EU30`, `PR3F_R05_3`–`5`, `PR3F_R07_7` (mock) | — | `EI09` (BLOCKED) | — | **BLOCKED** |
-| **AC03-18** | TLS material generation/import supported | — | `EU19`, `PR3F_R02_1`, `PR3F_R04_5`, `PR3F_R04_6` | — | `ES01`, `ES03` (BLOCKED) | — | **PASS** |
-| **AC03-19** | Invalid certificate and trust material rejected | — | `EU15`–`EU18`, `PR3F_R02_4`, `PR3F_R04_5`, `PR3F_R07_1`–`5` | — | `ES04`, `ES05` (BLOCKED) | — | **BLOCKED** |
+| **AC03-17** | Lab purge preserves integration resources and data | — | `EU30`, `PR3F_R05_3`–`5`, `PR3F_R07_7`, `PR3F2_R10_1`–`2`, `PR3F2_R11_1`–`6` (cross-component mock) | — | `EI09` (BLOCKED) | — | **BLOCKED** |
+| **AC03-18** | TLS material generation/import supported | — | `EU19`, `PR3F_R02_1`, `PR3F_R04_5`, `PR3F_R04_6`, `PR3F2_R15_2` | — | `ES01`, `ES03` (BLOCKED) | — | **PASS** |
+| **AC03-19** | Invalid certificate and trust material rejected | — | `EU15`–`EU18`, `PR3F_R02_4`, `PR3F_R04_5`, `PR3F_R07_1`–`5`, `PR3F2_R15_1` | — | `ES04`, `ES05` (BLOCKED) | — | **BLOCKED** |
 | **AC03-20** | Existing CA and identity preserved across restart | — | `EU19`, `PR3F_R04_1`–`4`, `PR3F_R04_6` | — | `ES17` (BLOCKED) | — | **BLOCKED** |
 | **AC03-21** | Secure controller quorum demonstrated | — | `PR3F_R02_1` | `EC06`, `EC07`, `EC12` | `ES01` (BLOCKED) | — | **BLOCKED** |
 | **AC03-22** | Secure broker registration demonstrated | — | `PR3F_R02_1` | `EC06`, `EC08`, `EC12` | `ES02` (BLOCKED) | — | **BLOCKED** |
@@ -98,14 +99,14 @@ Every criterion below preserves the **exact original `AC03-01` through `AC03-44`
 | **AC03-30** | Unauthorized topic/group access rejected | — | `PR3F_R06_5`, `PR3F_R06_6` (mock) | — | `ES12`, `ES13` (BLOCKED) | — | **BLOCKED** |
 | **AC03-31** | Application administrative actions appropriately denied | — | `PR3F_R06_5` (mock) | `EC12` | `ES14` (BLOCKED) | — | **BLOCKED** |
 | **AC03-32** | Scoped transactional authorization verified | — | `PR3F_R08_1` (fixture) | — | `ES15` (BLOCKED) | — | **BLOCKED** |
-| **AC03-33** | Secure health/readiness/admin tools verified | — | `EU25`, `EU26`, `PR3F_R06_1`–`7` (mock) | `EC15` | `ES16` (BLOCKED) | — | **BLOCKED** |
-| **AC03-34** | Secret material protected and absent from tracked artifacts | `T0.6` | `EU20`–`EU22`, `PR3F_R07_6`, `PR3F_R07_7` | `EC13` | — | — | **PASS** |
+| **AC03-33** | Secure health/readiness/admin tools verified | — | `EU25`, `EU26`, `PR3F_R06_1`–`7`, `PR3F2_R12_1`–`8`, `PR3F2_R14_1`–`6` (mock) | `EC15` | `ES16` (BLOCKED) | — | **BLOCKED** |
+| **AC03-34** | Secret material protected and absent from tracked artifacts | `T0.6` | `EU20`–`EU22`, `PR3F_R07_6`, `PR3F_R07_7`, `PR3F2_R15_3`–`5` | `EC13` | — | — | **PASS** |
 | **AC03-35** | Redacted evidence preserves diagnostic usefulness | — | `EU23`, `PR3F_R06_7` | — | — | — | **PASS** |
 | **AC03-36** | Lab admission denies non-lab environments | — | `EU27`, `EU29`, `PR3F_R01_1`–`5` | — | `ES18` (BLOCKED) | — | **PASS** |
 | **AC03-37** | Verified lab admission policy succeeds | — | `EU28`, `PR3F_R01_6` (mock live query) | — | `ES18` (BLOCKED) | — | **BLOCKED** |
 | **AC03-38** | Existing 185 unit regression cases preserved | — | `T1` (`98 + 87 = 185/185`) | — | — | — | **PASS** |
 | **AC03-39** | Existing 27 configuration cases preserved | — | — | `T2` (`12 + 15 = 27/27`) | — | — | **PASS** |
-| **AC03-40** | New regression/configuration cases pass | — | `EU01`–`EU30` (30) + `PR3F` (45) = `75/75` | `EC01`–`EC16` (`16/16`) | — | — | **PASS** |
+| **AC03-40** | New regression/configuration cases pass | — | `EU01`–`EU30` (30) + `PR3F` (45) + `PR3F2` (32) = `107/107` | `EC01`–`EC16` (`16/16`) | — | — | **PASS** |
 | **AC03-41** | D01–D03 follow-up items closed | `T0.1` | `KRF2_F01_1`, `KRF2_F01_2`, `EU13`, `EU14` | — | — | — | **PASS** |
 | **AC03-42** | Inherited live runtime obligations accurately tracked | — | — | — | `KI+KN` (25 BLOCKED), `IT+NET` (21 BLOCKED) | — | **BLOCKED** |
 | **AC03-43** | Independent secure remote client evidence obtained or explicitly BLOCKED | — | — | — | — | `T6` (BLOCKED) | **BLOCKED** |

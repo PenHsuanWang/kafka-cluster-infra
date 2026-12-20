@@ -189,12 +189,12 @@ KAFKA_RUNTIME=kraft ./scripts/readiness-probe.sh --mode external \
 ## Automated Testing & Qualification
 
 ```bash
-# Run all local non-destructive test tiers (T0 Static + T1 Unit 260 tests + T2 Effective Config 43 tests)
+# Run all local non-destructive test tiers (T0 Static + T1 Unit 292 tests + T2 Effective Config 43 tests)
 make test-local
 
 # Or individually:
-make test-static              # T0: git diff --check, bash -n (30 scripts), 3 compose layers, secret hygiene, optional shellcheck
-make test-unit                # T1: PR01 (98) + PR02 (87) + PR03 EU01-EU30 (30) + PR03-FIX01 (45) = 260 mocked unit tests
+make test-static              # T0: git diff --check, bash -n (31 scripts), 3 compose layers, secret hygiene, optional shellcheck
+make test-unit                # T1: PR01 (98) + PR02 (87) + PR03 EU (30) + FIX01 (45) + FIX02 (32) = 292 mocked unit tests
 make test-config              # T2: Legacy CT01-CT12 (12) + KRaft KC01-KC15 (15) + PR03 EC01-EC16 (16) = 43 effective config tests
 
 # Run real Docker runtime qualification against strictly disposable test projects:
@@ -212,7 +212,7 @@ make test-integration-legacy     # T5: Legacy ZooKeeper IT01-IT17, NET01-NET04
 
 - **[docs/engineering/kiq/KIQ_GATE01_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_GATE01_QUALIFICATION_REPORT.md)** — Phase I GATE-01 qualification status (`GATE_01_QUALIFICATION_PENDING`), unmet live criteria, and qualification VM runbook.
 - **[docs/engineering/kiq/KIQ_PR03_ARCHITECTURE.md](docs/engineering/kiq/KIQ_PR03_ARCHITECTURE.md)** — KIQ-PR03 multi-environment isolation, TLS/SASL_SSL/SCRAM/ACL security, secret lifecycle, and lab admission architecture.
-- **[docs/engineering/kiq/KIQ_PR03_IMPLEMENTATION_REPORT.md](docs/engineering/kiq/KIQ_PR03_IMPLEMENTATION_REPORT.md)**, **[KIQ_PR03_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_PR03_QUALIFICATION_REPORT.md)** & **[KIQ_PR03_REVIEW_FIX_REPORT.md](docs/engineering/kiq/KIQ_PR03_REVIEW_FIX_REPORT.md)** — KIQ-PR03 implementation traceability (`E01`–`E12`, `WP03.1`–`WP03.10`, `D01`–`D04`), FIX01 (`R01`–`R09`), and verbatim `AC03-01`–`AC03-44` qualification evidence.
+- **[docs/engineering/kiq/KIQ_PR03_IMPLEMENTATION_REPORT.md](docs/engineering/kiq/KIQ_PR03_IMPLEMENTATION_REPORT.md)**, **[KIQ_PR03_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_PR03_QUALIFICATION_REPORT.md)**, **[KIQ_PR03_REVIEW_FIX_REPORT.md](docs/engineering/kiq/KIQ_PR03_REVIEW_FIX_REPORT.md)** & **[KIQ_PR03_REVIEW_FIX02_REPORT.md](docs/engineering/kiq/KIQ_PR03_REVIEW_FIX02_REPORT.md)** — KIQ-PR03 implementation traceability (`E01`–`E12`, `WP03.1`–`WP03.10`, `D01`–`D04`), FIX01 (`R01`–`R09`), FIX02 (`R10`–`R15`), and verbatim `AC03-01`–`AC03-44` qualification evidence.
 - **[docs/engineering/kiq/KIQ_PR02_ARCHITECTURE.md](docs/engineering/kiq/KIQ_PR02_ARCHITECTURE.md)**, **[KIQ_PR02_IMPLEMENTATION_REPORT.md](docs/engineering/kiq/KIQ_PR02_IMPLEMENTATION_REPORT.md)** & **[KIQ_PR02_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_PR02_QUALIFICATION_REPORT.md)** — Preserved KIQ-PR02 KRaft reports.
 - **[docs/engineering/kiq/KIQ_PR01_IMPLEMENTATION_REPORT.md](docs/engineering/kiq/KIQ_PR01_IMPLEMENTATION_REPORT.md)** & **[KIQ_PR01_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_PR01_QUALIFICATION_REPORT.md)** — Preserved KIQ-PR01 baseline reports.
 - **[USER-GUIDE.md](USER-GUIDE.md)** & **[DEVELOPER-GUIDE-COMPLETE.md](DEVELOPER-GUIDE-COMPLETE.md)** — Operator workflows and client integration guide.
