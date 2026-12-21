@@ -407,29 +407,65 @@ if unexpected:
 ' "$ts_certs_pem" "$expected_ca_fp" "${KIQ_EXTRA_TRUSTED_CA_FINGERPRINTS:-}" "$ts_path"
 }
 
-# R15: Verify actual container runtime UID/GID read access to mounted secret files
-# without ever weakening host permissions or printing secret contents.
+# R15 + F03: Verify actual container runtime UID/GID read access to mounted secret
+# files across ALL THREE controllers and ALL THREE brokers without ever weakening
+# host permissions or printing secret contents.
+#
+# Parameters:
+#   $1 secrets_dir
+#   $2 mode ("direct" default, or "qualification" used by preflight.sh)
+#
 # Returns:
-#   0 - Container runtime user confirmed read access to all required mounted secrets
-#   1 - Missing or container-unreadable secret file (FATAL)
+#   0 - Read access confirmed across all 6 nodes (output carries explicit EVIDENCE_SOURCE)
+#   1 - Missing, symlinked, or container-unreadable secret file (FATAL)
 #   3 - Selected Kafka image not locally cached or Docker unavailable (BLOCKED/UNKNOWN)
+#   4 - Qualification mode rejected KIQ_SEC_CONTAINER_ACCESS_CMD test hook (NOT live evidence)
 kiq_sec_verify_container_secret_access() {
     local secrets_dir="$1"
+    local verify_mode="${2:-direct}"
     local kafka_image="confluentinc/cp-kafka:${KIQ_EFFECTIVE_KAFKA_VERSION:-8.2.5}"
     local node
+    local nodes_checked=0
 
-    for node in kafka-controller-1 kafka-1; do
+    # F03: In normal qualification (preflight.sh), NEVER accept a test hook as genuine
+    # live container-readability evidence!
+    if [ "$verify_mode" = "qualification" ] && [ -n "${KIQ_SEC_CONTAINER_ACCESS_CMD:-}" ]; then
+        printf "EVIDENCE_SOURCE=MOCK_TEST_HOOK_REJECTED (NOT_LIVE_RUNTIME) hook_set=true\n" >&2
+        return 4
+    fi
+
+    # Pre-check image availability once for real Docker runtime path (before iterating 6 nodes)
+    if [ -z "${KIQ_SEC_CONTAINER_ACCESS_CMD:-}" ]; then
+        if ! kiq_docker_timeout "${COMMAND_TIMEOUT_SECONDS:-15}" image inspect "$kafka_image" >/dev/null 2>&1; then
+            kiq_log_warn "Container secret read-access check BLOCKED: image '${kafka_image}' is not cached locally (EVIDENCE_SOURCE=LIVE_RUNTIME_BLOCKED)"
+            return 3
+        fi
+    fi
+
+    for node in kafka-controller-1 kafka-controller-2 kafka-controller-3 kafka-1 kafka-2 kafka-3; do
         local node_dir="${secrets_dir}/nodes/${node}"
         if [ ! -d "$node_dir" ] || [ -L "$node_dir" ]; then
             kiq_log_err "Container secret access check failed: node secrets dir missing or symlinked (${node_dir})"
             return 1
         fi
+        kiq_sec_assert_safe_path "$node_dir" "$secrets_dir" || return 1
+        kiq_sec_assert_permissions "$node_dir" "dir" || return 1
+
         local req_files="kafka.keystore.p12 kafka.truststore.p12 keystore_creds key_creds truststore_creds bootstrap-scram.args"
-        if [ "$node" = "kafka-controller-1" ]; then
-            req_files="${req_files} controller-admin.properties"
-        else
-            req_files="${req_files} broker_jaas.conf broker-admin.properties readiness-client.properties"
-        fi
+        case "$node" in
+            kafka-controller-*)
+                req_files="${req_files} controller-admin.properties"
+                ;;
+            *)
+                req_files="${req_files} broker_jaas.conf broker-admin.properties readiness-client.properties"
+                ;;
+        esac
+
+        local rf=""
+        for rf in $req_files; do
+            kiq_sec_assert_safe_path "${node_dir}/${rf}" "$secrets_dir" || return 1
+            kiq_sec_assert_permissions "${node_dir}/${rf}" "file" || return 1
+        done
 
         if [ -n "${KIQ_SEC_CONTAINER_ACCESS_CMD:-}" ]; then
             local hook_rc=0
@@ -437,13 +473,8 @@ kiq_sec_verify_container_secret_access() {
             if [ "$hook_rc" -ne 0 ]; then
                 return "$hook_rc"
             fi
+            nodes_checked=$((nodes_checked + 1))
             continue
-        fi
-
-        # Check if selected image is locally cached before attempting container mount probe
-        if ! kiq_docker_timeout "${COMMAND_TIMEOUT_SECONDS:-15}" image inspect "$kafka_image" >/dev/null 2>&1; then
-            kiq_log_warn "Container secret read-access check BLOCKED: image '${kafka_image}' is not cached locally"
-            return 3
         fi
 
         local probe_out="" probe_rc=0
@@ -475,7 +506,14 @@ printf "OK:%s\n" "$uid_info"
             kiq_log_err "Container runtime secret access check FAILED for '${node}': $(printf "%s" "$probe_out" | kiq_sec_redact_stream)"
             return 1
         fi
+        nodes_checked=$((nodes_checked + 1))
     done
+
+    if [ -n "${KIQ_SEC_CONTAINER_ACCESS_CMD:-}" ]; then
+        printf "EVIDENCE_SOURCE=MOCK_TEST_HOOK (NOT_LIVE_RUNTIME) nodes_checked=%d\n" "$nodes_checked"
+    else
+        printf "EVIDENCE_SOURCE=LIVE_CONTAINER_RUNTIME image=%s nodes_checked=%d\n" "$kafka_image" "$nodes_checked"
+    fi
     return 0
 }
 
@@ -1005,8 +1043,14 @@ kiq_sec_generate_environment_material() {
         cp "${secrets_dir}/credentials/principals.secret.json" "${staging_dir}/credentials/principals.secret.json"
         chmod 600 "${staging_dir}/credentials/principals.secret.json"
     fi
-    if [ -f "${secrets_dir}/credentials/principal-state.json" ] && [ ! -L "${secrets_dir}/credentials/principal-state.json" ]; then
-        cp "${secrets_dir}/credentials/principal-state.json" "${staging_dir}/credentials/principal-state.json"
+    if [ -L "${secrets_dir}/credentials/principal-state.json" ]; then
+        kiq_log_err "Refusing certificate replacement: principal-state.json is a symlink"
+        rm -rf "$staging_dir"
+        return 1
+    fi
+    if [ -f "${secrets_dir}/credentials/principal-state.json" ]; then
+        kiq_sec_assert_permissions "${secrets_dir}/credentials/principal-state.json" "file" || { rm -rf "$staging_dir"; return 1; }
+        cp "${secrets_dir}/credentials/principal-state.json" "${staging_dir}/credentials/principal-state.json" || { rm -rf "$staging_dir"; return 1; }
         chmod 600 "${staging_dir}/credentials/principal-state.json"
     fi
 
@@ -1062,8 +1106,14 @@ kiq_sec_import_ca_material() {
         cp "${secrets_dir}/credentials/principals.secret.json" "${staging_dir}/credentials/principals.secret.json"
         chmod 600 "${staging_dir}/credentials/principals.secret.json"
     fi
-    if [ -f "${secrets_dir}/credentials/principal-state.json" ] && [ ! -L "${secrets_dir}/credentials/principal-state.json" ]; then
-        cp "${secrets_dir}/credentials/principal-state.json" "${staging_dir}/credentials/principal-state.json"
+    if [ -L "${secrets_dir}/credentials/principal-state.json" ]; then
+        kiq_log_err "Refusing certificate replacement: principal-state.json is a symlink"
+        rm -rf "$staging_dir"
+        return 1
+    fi
+    if [ -f "${secrets_dir}/credentials/principal-state.json" ]; then
+        kiq_sec_assert_permissions "${secrets_dir}/credentials/principal-state.json" "file" || { rm -rf "$staging_dir"; return 1; }
+        cp "${secrets_dir}/credentials/principal-state.json" "${staging_dir}/credentials/principal-state.json" || { rm -rf "$staging_dir"; return 1; }
         chmod 600 "${staging_dir}/credentials/principal-state.json"
     fi
 
@@ -1279,7 +1329,7 @@ for kind, val in required:
         kiq_sec_validate_truststore_anchors "$ts" "$ts_creds" "$ca_fp" || return 1
     done
 
-    # 9. Verify required server & client secret files + shared client truststore anchor inventory (R07, R15)
+    # 9. Verify required server & client secret files + shared & EVERY per-principal client truststore (R07, R15, F03)
     kiq_sec_assert_safe_path "${secrets_dir}/credentials/principals.secret.json" "$secrets_dir" || return 1
     kiq_sec_assert_permissions "${secrets_dir}/credentials/principals.secret.json" "file" || return 1
     kiq_sec_assert_safe_path "${secrets_dir}/credentials/store.pass" "$secrets_dir" || return 1
@@ -1287,6 +1337,114 @@ for kind, val in required:
     kiq_sec_assert_safe_path "${secrets_dir}/clients/truststore.p12" "$secrets_dir" || return 1
     kiq_sec_assert_permissions "${secrets_dir}/clients/truststore.p12" "file" || return 1
     kiq_sec_validate_truststore_anchors "${secrets_dir}/clients/truststore.p12" "${secrets_dir}/credentials/store.pass" "$ca_fp" || return 1
+
+    # F03: Validate EVERY issued per-principal client directory, properties, and complete
+    # PKCS12 truststore anchor inventory (single Python invocation for low latency without
+    # weakening any path, symlink, permission, or cryptographic check).
+    local by_princ_root="${secrets_dir}/clients/by-principal"
+    kiq_sec_assert_safe_path "$by_princ_root" "$secrets_dir" || return 1
+    kiq_sec_assert_permissions "$by_princ_root" "dir" || return 1
+    python3 -c '
+import json, os, re, stat, subprocess, sys
+
+secrets_dir, creds_path, by_root, pass_file, expected_fp, extra_raw = sys.argv[1:7]
+try:
+    with open(creds_path) as f:
+        d = json.load(f)
+except Exception as exc:
+    print(f"Malformed principals.secret.json ({creds_path}): {exc}", file=sys.stderr)
+    sys.exit(1)
+pmap = d.get("principals")
+if not isinstance(pmap, dict) or not pmap:
+    print(f"principals.secret.json missing principals map ({creds_path})", file=sys.stderr)
+    sys.exit(1)
+
+names = set(pmap.keys())
+if os.path.isdir(by_root):
+    for entry in os.listdir(by_root):
+        names.add(entry)
+
+real_root = os.path.realpath(secrets_dir)
+allowed = {expected_fp.strip()}
+for tok in extra_raw.replace(",", " ").split():
+    if tok.strip():
+        allowed.add(tok.strip())
+
+def check_safe_and_perms(target, kind):
+    if not target or ".." in target.split(os.sep):
+        print(f"Unsafe path traversal rejected: {target}", file=sys.stderr)
+        sys.exit(1)
+    if not os.path.exists(target) or os.path.islink(target):
+        print(f"Required per-principal secret {kind} missing or symlinked: {target}", file=sys.stderr)
+        sys.exit(1)
+    real_t = os.path.realpath(target)
+    if real_t != real_root and not real_t.startswith(real_root + os.sep):
+        print(f"Path escape outside secrets root rejected: {target}", file=sys.stderr)
+        sys.exit(1)
+    rel = os.path.relpath(target, secrets_dir)
+    cur = secrets_dir
+    for comp in rel.split(os.sep):
+        if comp in ("", "."):
+            continue
+        cur = os.path.join(cur, comp)
+        if os.path.islink(cur):
+            print(f"Symlink component rejected in secret path: {cur}", file=sys.stderr)
+            sys.exit(1)
+    st = os.lstat(target)
+    mode = stat.S_IMODE(st.st_mode)
+    if kind == "dir" and not stat.S_ISDIR(st.st_mode):
+        print(f"Expected directory for per-principal secret path: {target}", file=sys.stderr)
+        sys.exit(1)
+    if kind == "file" and (not stat.S_ISREG(st.st_mode) or st.st_size == 0):
+        print(f"Expected non-empty regular file for per-principal secret: {target}", file=sys.stderr)
+        sys.exit(1)
+    if (mode & 0o027) != 0:
+        print(f"Unsafe permissions {oct(mode)} on per-principal secret {kind} {target}", file=sys.stderr)
+        sys.exit(1)
+
+for p_name in sorted(names):
+    p_dir = os.path.join(by_root, p_name)
+    p_ts = os.path.join(p_dir, "truststore.p12")
+    p_cprops = os.path.join(p_dir, "client.properties")
+    p_hprops = os.path.join(p_dir, f"{p_name}.properties")
+    check_safe_and_perms(p_dir, "dir")
+    check_safe_and_perms(p_ts, "file")
+    check_safe_and_perms(p_cprops, "file")
+    check_safe_and_perms(p_hprops, "file")
+
+    p12 = subprocess.run(
+        ["openssl", "pkcs12", "-in", p_ts, "-passin", f"file:{pass_file}", "-nokeys"],
+        text=True, capture_output=True, check=False,
+    )
+    if p12.returncode != 0 or not p12.stdout.strip():
+        print(f"Failed to open per-principal PKCS12 truststore {p_ts}", file=sys.stderr)
+        sys.exit(1)
+    blocks = re.findall(
+        r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+        p12.stdout, flags=re.DOTALL,
+    )
+    if not blocks:
+        print(f"Per-principal PKCS12 truststore {p_ts} contains zero certificates", file=sys.stderr)
+        sys.exit(1)
+    found_fps = set()
+    for blk in blocks:
+        xp = subprocess.run(
+            ["openssl", "x509", "-noout", "-fingerprint", "-sha256"],
+            input=blk + "\n", text=True, capture_output=True, check=False,
+        )
+        if xp.returncode != 0 or "=" not in xp.stdout:
+            print(f"Per-principal PKCS12 truststore {p_ts} contains an unreadable certificate entry", file=sys.stderr)
+            sys.exit(1)
+        found_fps.add(xp.stdout.strip().split("=", 1)[1].strip())
+    if expected_fp.strip() not in found_fps:
+        print(f"Per-principal PKCS12 truststore {p_ts} missing expected CA fingerprint ({expected_fp})", file=sys.stderr)
+        sys.exit(1)
+    unexpected = sorted(found_fps - allowed)
+    if unexpected:
+        print(f"Per-principal PKCS12 truststore {p_ts} contains {len(unexpected)} unexpected unauthorized trust anchor(s): {unexpected}", file=sys.stderr)
+        sys.exit(1)
+' "$secrets_dir" "${secrets_dir}/credentials/principals.secret.json" "$by_princ_root" \
+  "${secrets_dir}/credentials/store.pass" "$ca_fp" "${KIQ_EXTRA_TRUSTED_CA_FINGERPRINTS:-}" || return 1
 
     local ctrl brk
     for ctrl in kafka-controller-1 kafka-controller-2 kafka-controller-3; do

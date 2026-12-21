@@ -197,6 +197,7 @@ if ! DOCKER_INFO_RAW="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
 fi
 
 IFS='|' read -r D_OSTYPE D_ARCH D_NCPU D_MEM_BYTES D_ROOT_DIR D_DRIVER D_OS <<< "$DOCKER_INFO_RAW"
+DAEMON_UUID="$(kiq_get_docker_daemon_id 2>/dev/null || true)"
 
 # Resolve effective Docker endpoint strictly by Docker CLI precedence (R14):
 #   1. Explicit DOCKER_CONTEXT (passed via --context to kiq_docker) -> must inspect context
@@ -668,13 +669,17 @@ if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
                     record_check "security_material" "FATAL" "Existing environment security material failed validation: $(printf "%s" "$pf_sec_err" | head -n 1)"
                     sec_check_ok=false
                 else
-                    # R15: Verify actual container runtime UID/GID secret read access when image is available
+                    # R15 + F03: Verify actual container runtime UID/GID secret read access across all 6 nodes.
+                    # Passes "qualification" mode so test hooks (KIQ_SEC_CONTAINER_ACCESS_CMD) can NEVER
+                    # produce genuine live PASS evidence during qualification!
                     c_acc_out="" c_acc_rc=0
-                    c_acc_out="$(kiq_sec_verify_container_secret_access "$pf_sec_dir" 2>&1)" || c_acc_rc=$?
+                    c_acc_out="$(kiq_sec_verify_container_secret_access "$pf_sec_dir" "qualification" 2>&1)" || c_acc_rc=$?
                     if [ "$c_acc_rc" -eq 0 ]; then
-                        record_check "container_secret_access" "PASS" "Container runtime user confirmed read access to mounted secret files"
+                        record_check "container_secret_access" "PASS" "Live container runtime confirmed read access to mounted secret files across all 6 nodes ($(printf "%s" "$c_acc_out" | tail -n 1))"
                     elif [ "$c_acc_rc" -eq 3 ]; then
-                        record_check "container_secret_access" "UNKNOWN" "Container runtime secret read-access check BLOCKED (image not locally cached)"
+                        record_check "container_secret_access" "UNKNOWN" "Container runtime secret read-access check BLOCKED (image not locally cached; evidence_source=live_runtime_blocked)"
+                    elif [ "$c_acc_rc" -eq 4 ]; then
+                        record_check "container_secret_access" "UNKNOWN" "Container secret access test hook rejected for qualification (evidence_source=mock_test_hook_rejected; live container verification remains BLOCKED)"
                     else
                         record_check "container_secret_access" "FATAL" "Container runtime cannot read mounted secret files: $(printf "%s" "$c_acc_out" | head -n 1)"
                         sec_check_ok=false
