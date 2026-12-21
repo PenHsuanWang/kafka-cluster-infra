@@ -585,10 +585,10 @@ applications:
     consumer_group_prefix: app-a.
     transactional_id_prefix: app-a.
 EOF
-# Seed password for newly named app-a-writer in principals.secret.json (as security-bootstrap would)
+# Seed password & isolated per-principal client bundle for newly named app-a-writer (as security-bootstrap would)
 python3 -c '
-import base64, hashlib, json, secrets, sys
-p = sys.argv[1]
+import base64, hashlib, json, os, secrets, shutil, sys
+p, sec_dir = sys.argv[1], sys.argv[2]
 d = json.load(open(p))
 pw = secrets.token_urlsafe(24)
 salt = secrets.token_bytes(24)
@@ -598,7 +598,17 @@ d["principals"]["app-a-writer"] = {
     "salted_password_b64": base64.b64encode(hashlib.pbkdf2_hmac("sha512", pw.encode(), salt, 8192)).decode(),
 }
 json.dump(d, open(p, "w"), indent=2)
-' "${R12_SEC}/credentials/principals.secret.json"
+bp_dir = os.path.join(sec_dir, "clients", "by-principal", "app-a-writer")
+os.makedirs(bp_dir, mode=0o700, exist_ok=True)
+os.chmod(bp_dir, 0o700)
+shutil.copy2(os.path.join(sec_dir, "clients", "truststore.p12"), os.path.join(bp_dir, "truststore.p12"))
+os.chmod(os.path.join(bp_dir, "truststore.p12"), 0o600)
+for fn in ("client.properties", "app-a-writer.properties"):
+    fp = os.path.join(bp_dir, fn)
+    with open(fp, "w") as f:
+        f.write("security.protocol=SASL_SSL\n")
+    os.chmod(fp, 0o600)
+' "${R12_SEC}/credentials/principals.secret.json" "${R12_SEC}"
 chmod 600 "${R12_SEC}/credentials/principals.secret.json"
 KIQ_DOCKER_BIN="${R12_DIR}/docker" KIQ_STATE_DIR="$R12_STATE" ENVIRONMENT=integration \
     KIQ_PRINCIPALS_POLICY_FILE="${TMP_BASE}/policy_renamed.yml" \

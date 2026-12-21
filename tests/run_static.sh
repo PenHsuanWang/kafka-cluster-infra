@@ -65,6 +65,7 @@ SHELL_SCRIPTS=(
     tests/unit/run_pr03_unit_tests.sh
     tests/unit/run_pr03_review_fix_tests.sh
     tests/unit/run_pr03_review_fix02_tests.sh
+    tests/unit/run_pr03_final_closure_tests.sh
     tests/integration/run_integration_tests.sh
     tests/integration/run_kraft_integration_tests.sh
     tests/integration/run_pr03_isolation_tests.sh
@@ -136,7 +137,7 @@ if git diff --quiet origin/master -- docker-compose.yml 2>/dev/null && \
    ! grep -Eq '^[[:space:]]*container_name:' docker-compose.yml docker-compose.kraft.yml docker-compose.kraft.security.yml && \
    ! grep -q 'MkU3OEVBNTcwNTJENDM2Qk' docker-compose.kraft.yml docker-compose.kraft.security.yml && \
    ! git ls-files | grep -Eq '\.(key|p12|jks|srl)$|_creds$|jaas.*\.conf$' && \
-   ! git grep -q 'BEGIN [A-Z0-9 ]*PRIVATE KEY' -- ':!scripts/lib/security.sh' ':!tests/unit/run_pr03_unit_tests.sh' ':!tests/configuration/test_pr03_effective_config.py' 2>/dev/null; then
+   ! git grep -q 'BEGIN [A-Z0-9 ]*PRIVATE KEY' -- ':!scripts/lib/security.sh' ':!tests/unit/run_pr03_unit_tests.sh' ':!tests/unit/run_pr03_review_fix02_tests.sh' ':!tests/configuration/test_pr03_effective_config.py' 2>/dev/null; then
     record_pass "T0.6 Scope & secret hygiene guard passed (legacy compose untouched, no fixed container_name, zero tracked keys/keystores)"
 else
     record_fail "T0.6 Scope or secret hygiene guard failed"

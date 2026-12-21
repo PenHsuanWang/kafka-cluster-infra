@@ -139,6 +139,7 @@ test-unit: ## Run T1 unit regression test suite (PR01 98 + PR02 87 + PR03 EU01-E
 	@./tests/unit/run_pr03_unit_tests.sh
 	@./tests/unit/run_pr03_review_fix_tests.sh
 	@./tests/unit/run_pr03_review_fix02_tests.sh
+	@./tests/unit/run_pr03_final_closure_tests.sh
 
 test-config: ## Run T2 effective Compose configuration test suite (PR01 CT01-CT12 + PR02 KC01-KC15 + PR03 EC01-EC16)
 	@python3 ./tests/configuration/test_effective_config.py
