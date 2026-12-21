@@ -9,7 +9,7 @@
 | **Default Branch (`master`)** | `24ed0046807a1101371fa84cc27e783ff145f1be` (`Merge pull request #3 from PenHsuanWang/feature/modern-kraft-runtime`) |
 | **Feature Branch** | `feature/environment-isolation-security` |
 | **Legacy Compatibility** | `docker-compose.yml` untouched (`git diff origin/master -- docker-compose.yml` is empty); `KAFKA_RUNTIME=zookeeper` (Confluent `7.5.0`) and `KAFKA_RUNTIME=kraft` (Confluent `8.2.5`, 3 controllers + 3 brokers, RF=3, min ISR=2) fully preserved |
-| **Implementation Status** | Complete across `WP03.1`–`WP03.10`, `D01`–`D03`, `KIQ-PR03-FIX01` (`R01`–`R09`), and `KIQ-PR03-FIX02` (`R10`–`R15`, see `KIQ_PR03_REVIEW_FIX02_REPORT.md`); live Docker runtime qualification (`D04`, `EI01`–`EI10`, `ES01`–`ES18`, `KI01`–`KI20`, `KN01`–`KN05`, `IT01`–`IT17`, `NET01`–`NET04`) remains `BLOCKED` by workstation environment constraints |
+| **Implementation Status** | Complete across `WP03.1`–`WP03.10`, `D01`–`D03`, `KIQ-PR03-FIX01` (`R01`–`R09`), `KIQ-PR03-FIX02` (`R10`–`R15`), and Final Security Boundary Closure (`F01`–`F03`, see `KIQ_PR03_REVIEW_FIX02_REPORT.md`); live Docker runtime qualification (`D04`, `EI01`–`EI10`, `ES01`–`ES18`, `KI01`–`KI20`, `KN01`–`KN05`, `IT01`–`IT17`, `NET01`–`NET04`) remains `BLOCKED` by workstation environment constraints |
 
 ---
 
@@ -56,7 +56,7 @@
 | **WP03.7** | File-based secret protection, `.gitignore`, & redacted diagnostics | `scripts/lib/security.sh`, `.gitignore`, `config/security/client-integration-example.properties`, `tests/run_static.sh` | `EC13`, `EU20`–`EU23`, `T0.6`, `ES14` |
 | **WP03.8** | Secure client integration across all runtime tools | `scripts/health-check.sh`, `scripts/readiness-probe.sh`, `scripts/create-topics.sh`, `scripts/performance-test.sh`, `scripts/start-cluster.sh`, `scripts/stop-cluster.sh`, `scripts/preflight.sh`, `Makefile` | `EU26`, `EC15`, `ES15`–`ES16` |
 | **WP03.9** | Fail-closed lab admission boundary & safe environment cleanup | `scripts/environment-admission.sh`, `scripts/stop-cluster.sh`, `Makefile` | `EU27`–`EU30`, `ES17`–`ES18` |
-| **WP03.10** | Regression tests, qualification harnesses, docs & GATE-01 | `tests/unit/run_pr03_unit_tests.sh`, `tests/unit/run_pr03_review_fix_tests.sh`, `tests/unit/run_pr03_review_fix02_tests.sh`, `tests/configuration/test_pr03_effective_config.py`, `tests/integration/run_pr03_{isolation,security}_tests.sh`, `tests/fixtures/KraftTxProbe.java`, `tests/run_static.sh`, `docs/engineering/kiq/KIQ_PR03_*.md`, `KIQ_GATE01_QUALIFICATION_REPORT.md`, `README.md` | `T0`, `T1` (`292/292`), `T2` (`43/43`), `T3`–`T6` (`BLOCKED`) |
+| **WP03.10** | Regression tests, qualification harnesses, docs & GATE-01 | `tests/unit/run_pr03_unit_tests.sh`, `tests/unit/run_pr03_review_fix_tests.sh`, `tests/unit/run_pr03_review_fix02_tests.sh`, `tests/unit/run_pr03_final_closure_tests.sh`, `tests/configuration/test_pr03_effective_config.py`, `tests/integration/run_pr03_{isolation,security}_tests.sh`, `tests/fixtures/KraftTxProbe.java`, `tests/run_static.sh`, `docs/engineering/kiq/KIQ_PR03_*.md`, `KIQ_GATE01_QUALIFICATION_REPORT.md`, `README.md` | `T0`, `T1` (`307/307`), `T2` (`43/43`), `T3`–`T6` (`BLOCKED`) |
 
 ---
 
@@ -79,6 +79,7 @@
 - `tests/unit/run_pr03_unit_tests.sh`
 - `tests/unit/run_pr03_review_fix_tests.sh`
 - `tests/unit/run_pr03_review_fix02_tests.sh`
+- `tests/unit/run_pr03_final_closure_tests.sh`
 - `tests/integration/run_pr03_isolation_tests.sh`
 - `tests/integration/run_pr03_security_tests.sh`
 - `docs/engineering/kiq/KIQ_PR03_ARCHITECTURE.md`

@@ -19,13 +19,13 @@ A merged Pull Request or passing mocked unit test suite is **not** live runtime 
 |---|---|---|---|
 | **KIQ-PR01** (Runtime & Configuration Hardening) | **PASS** (`98/98` unit, `12/12` config) | Merged to `master` (PR #2) | **BLOCKED** (`IT01`–`IT17`, `NET01`–`NET04`: 21 BLOCKED) |
 | **KIQ-PR02** (Modern Kafka & KRaft Architecture) | **PASS** (`87/87` unit, `15/15` config) | Merged to `master` (PR #3, conditional) | **BLOCKED** (`KI01`–`KI20`, `KN01`–`KN05`: 25 BLOCKED) |
-| **KIQ-PR03** (Environment Isolation & Security + FIX01/FIX02) | **PASS** (`107/107` unit [`30` + `45` FIX01 + `32` FIX02], `16/16` config) | Feature branch `feature/environment-isolation-security` | **BLOCKED** (`EI01`–`EI10`: 10 BLOCKED; `ES01`–`ES18`: 18 BLOCKED; `T6` Remote VM: BLOCKED) |
+| **KIQ-PR03** (Environment Isolation & Security + FIX01/FIX02/Final Closure) | **PASS** (`122/122` unit [`30` + `45` FIX01 + `32` FIX02 + `15` Final Closure], `16/16` config) | Feature branch `feature/environment-isolation-security` | **BLOCKED** (`EI01`–`EI10`: 10 BLOCKED; `ES01`–`ES18`: 18 BLOCKED; `T6` / `AC03-43` Remote VM: BLOCKED) |
 
 **Cumulative Non-Destructive Suite Totals (Current Branch):**
-- **T0 Static Validation:** `6 PASS`, `0 FAIL`, `1 BLOCKED` (`T0.7` `shellcheck` unavailable; 31 scripts & 3 Compose layers verified)
-- **T1 Unit & Regression:** **`292 PASS`**, `0 FAIL` (`24 + 42 + 32 + 24 + 36 + 27 + 30 + 45 + 32`)
+- **T0 Static Validation:** `6 PASS`, `0 FAIL`, `1 BLOCKED` (`T0.7` `shellcheck` unavailable; 32 scripts & 3 Compose layers verified)
+- **T1 Unit & Regression:** **`307 PASS`**, `0 FAIL` (`24 + 42 + 32 + 24 + 36 + 27 + 30 + 45 + 32 + 15`)
 - **T2 Effective Configuration:** **`43 PASS`**, `0 FAIL` (`12 + 15 + 16`)
-- **T3–T6 Live Runtime Qualification:** `0 PASS`, `0 FAIL`, **`74 BLOCKED`** (`10 EI` + `18 ES` + `25 KI/KN` + `21 IT/NET`) plus remote VM connectivity (`T6`).
+- **T3–T6 Live Runtime Qualification:** `0 PASS`, `0 FAIL`, **`74 BLOCKED`** (`10 EI` + `18 ES` + `25 KI/KN` + `21 IT/NET`) plus remote VM connectivity (`T6` / `AC03-43`). Direct integration scripts exit `3` (`QUALIFICATION_PENDING`) when mandatory tests are blocked; Makefile wrappers exit `2` on any nonzero script status.
 
 ---
 

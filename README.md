@@ -189,12 +189,12 @@ KAFKA_RUNTIME=kraft ./scripts/readiness-probe.sh --mode external \
 ## Automated Testing & Qualification
 
 ```bash
-# Run all local non-destructive test tiers (T0 Static + T1 Unit 292 tests + T2 Effective Config 43 tests)
+# Run all local non-destructive test tiers (T0 Static + T1 Unit 307 tests + T2 Effective Config 43 tests)
 make test-local
 
 # Or individually:
-make test-static              # T0: git diff --check, bash -n (31 scripts), 3 compose layers, secret hygiene, optional shellcheck
-make test-unit                # T1: PR01 (98) + PR02 (87) + PR03 EU (30) + FIX01 (45) + FIX02 (32) = 292 mocked unit tests
+make test-static              # T0: git diff --check, bash -n (32 scripts), 3 compose layers, secret hygiene, optional shellcheck
+make test-unit                # T1: PR01 (98) + PR02 (87) + PR03 EU (30) + FIX01 (45) + FIX02 (32) + Final Closure (15) = 307 mocked unit tests
 make test-config              # T2: Legacy CT01-CT12 (12) + KRaft KC01-KC15 (15) + PR03 EC01-EC16 (16) = 43 effective config tests
 
 # Run real Docker runtime qualification against strictly disposable test projects:
