@@ -138,11 +138,59 @@ BOOTSTRAP="kafka-1:19092"
 STATE_FILE="${SECRETS_DIR}/credentials/principal-state.json"
 CREDS_FILE="${SECRETS_DIR}/credentials/principals.secret.json"
 
-# R12: Validate principal-state.json schema, permissions, and daemon/project ownership fail-closed
-validate_principal_state_file() {
-    if [ ! -e "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+# F01 + R12: Validate principal-state.json schema-v2 fields, cross-field consistency,
+# permissions, daemon/project ownership, and established-environment preservation.
+ENV_MANIFEST_STATE="absent"
+detect_environment_manifest_state() {
+    local mf=""
+    mf="$(kiq_env_manifest_file "$DAEMON_ID" "$COMPOSE_PROJECT_NAME")"
+    if [ ! -e "$mf" ] && [ ! -L "$mf" ]; then
+        ENV_MANIFEST_STATE="absent"
         return 0
     fi
+    if [ -L "$mf" ] || [ ! -f "$mf" ] || [ ! -r "$mf" ]; then
+        kiq_log_err "Environment manifest unreadable or symlinked: ${mf}"
+        return 1
+    fi
+    ENV_MANIFEST_STATE="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+st = (d.get("state") or "").strip()
+if st not in ("initializing", "initialized"):
+    print(f"Invalid environment manifest state {st!r}", file=sys.stderr)
+    sys.exit(1)
+print(st)
+' "$mf")"
+}
+
+print_missing_principal_state_recovery() {
+    local reason="$1"
+    kiq_log_err "Principal state missing for established environment '${COMPOSE_PROJECT_NAME}' (${reason}): expected '${STATE_FILE}'."
+    kiq_log_err "Refusing to infer all principals active or mutate Kafka credentials/ACLs (fail-closed)."
+    kiq_log_err "Documented state recovery procedure:"
+    kiq_log_err "  1. Restore '${STATE_FILE}' (mode 0600) from your protected environment backup if available."
+    kiq_log_err "  2. Otherwise, audit live Kafka state with read-only queries:"
+    kiq_log_err "       kafka-configs --describe --entity-type users"
+    kiq_log_err "       kafka-acls --list"
+    kiq_log_err "  3. Reconstruct a verified schema-v2 principal-state.json reflecting actual ACTIVE and REVOKED principals (never assume previously revoked users are active), then run 'acl-bootstrap.sh --verify'."
+}
+
+validate_principal_state_file() {
+    detect_environment_manifest_state || return 1
+
+    if [ ! -e "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+        if [ "$ENV_MANIFEST_STATE" = "initialized" ]; then
+            print_missing_principal_state_recovery "environment manifest state=initialized"
+            return 1
+        fi
+        if [ "$ACTION" != "apply" ]; then
+            print_missing_principal_state_recovery "required for --${ACTION} (environment state=${ENV_MANIFEST_STATE})"
+            return 1
+        fi
+        return 0
+    fi
+
     kiq_sec_assert_safe_path "$STATE_FILE" "$SECRETS_DIR" || return 1
     kiq_sec_assert_permissions "$STATE_FILE" "file" || return 1
     python3 -c '
@@ -154,36 +202,68 @@ try:
 except Exception as exc:
     print(f"Malformed principal-state.json ({path}): {exc}", file=sys.stderr)
     sys.exit(1)
-if not isinstance(st, dict) or st.get("schema_version") not in (1, 2):
-    print(f"Unsupported or malformed principal-state.json schema ({path})", file=sys.stderr)
+if not isinstance(st, dict) or st.get("schema_version") != 2:
+    print(f"Unsupported or malformed principal-state.json schema (expected schema_version=2) ({path})", file=sys.stderr)
     sys.exit(1)
 did = st.get("docker_daemon_id")
 proj = st.get("compose_project")
 if did != exp_daemon or proj != exp_proj:
     print(f"Foreign principal-state.json ownership rejected: bound to ({did}, {proj}), current ({exp_daemon}, {exp_proj})", file=sys.stderr)
     sys.exit(1)
+if not isinstance(st.get("updated_at_utc"), str) or not st["updated_at_utc"].strip():
+    print(f"Incomplete principal-state.json: missing required updated_at_utc ({path})", file=sys.stderr)
+    sys.exit(1)
+
 valid_states = {"ACTIVE", "REVOCATION_PENDING", "REVOKED", "REENROLLMENT_PENDING"}
 p_map = st.get("principals")
-if p_map is not None:
-    if not isinstance(p_map, dict):
-        print(f"Invalid principals map in principal-state.json ({path})", file=sys.stderr)
-        sys.exit(1)
-    for u, rec in p_map.items():
-        if not isinstance(rec, dict) or rec.get("status") not in valid_states:
-            print(f"Invalid principal state for {u!r} in principal-state.json ({path})", file=sys.stderr)
-            sys.exit(1)
 rev = st.get("revoked_principals")
-if rev is not None and not isinstance(rev, dict):
-    print(f"Invalid revoked_principals in principal-state.json ({path})", file=sys.stderr)
-    sys.exit(1)
 hist = st.get("managed_principals_history")
-if hist is not None and (not isinstance(hist, list) or not all(isinstance(x, str) and x for x in hist)):
-    print(f"Invalid managed_principals_history in principal-state.json ({path})", file=sys.stderr)
-    sys.exit(1)
 macls = st.get("managed_acls")
-if macls is not None and (not isinstance(macls, list) or not all(isinstance(x, str) for x in macls)):
-    print(f"Invalid managed_acls in principal-state.json ({path})", file=sys.stderr)
+
+if not isinstance(p_map, dict):
+    print(f"Incomplete or invalid principals map in principal-state.json ({path})", file=sys.stderr)
     sys.exit(1)
+if not isinstance(rev, dict):
+    print(f"Incomplete or invalid revoked_principals map in principal-state.json ({path})", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(hist, list) or not all(isinstance(x, str) and x.strip() for x in hist):
+    print(f"Incomplete or invalid managed_principals_history in principal-state.json ({path})", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(macls, list) or not all(isinstance(x, str) and len(x.split("|")) == 7 for x in macls):
+    print(f"Incomplete or invalid managed_acls in principal-state.json ({path})", file=sys.stderr)
+    sys.exit(1)
+
+hist_set = set(hist)
+for u, rec in p_map.items():
+    if not isinstance(u, str) or not u.strip():
+        print(f"Invalid principal key {u!r} in principal-state.json ({path})", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(rec, dict) or rec.get("status") not in valid_states:
+        print(f"Invalid principal state for {u!r} in principal-state.json ({path})", file=sys.stderr)
+        sys.exit(1)
+    if u not in hist_set:
+        print(f"Inconsistent principal-state.json: principal {u!r} missing from managed_principals_history ({path})", file=sys.stderr)
+        sys.exit(1)
+    st_val = rec["status"]
+    if st_val in ("REVOCATION_PENDING", "REVOKED"):
+        if u not in rev or not isinstance(rev[u], dict) or rev[u].get("status") != st_val:
+            print(f"Inconsistent principal-state.json: principal {u!r} is {st_val} in principals but mismatched in revoked_principals ({path})", file=sys.stderr)
+            sys.exit(1)
+    elif st_val == "ACTIVE":
+        if u in rev:
+            print(f"Inconsistent principal-state.json: principal {u!r} is ACTIVE in principals but also listed in revoked_principals ({path})", file=sys.stderr)
+            sys.exit(1)
+
+for ru, rrec in rev.items():
+    if not isinstance(rrec, dict) or rrec.get("status") not in ("REVOCATION_PENDING", "REVOKED"):
+        print(f"Invalid revoked_principals entry for {ru!r} in principal-state.json ({path})", file=sys.stderr)
+        sys.exit(1)
+    if ru not in p_map or p_map[ru].get("status") != rrec.get("status"):
+        print(f"Inconsistent principal-state.json: revoked_principals entry {ru!r} does not match principals map ({path})", file=sys.stderr)
+        sys.exit(1)
+    if ru not in hist_set:
+        print(f"Inconsistent principal-state.json: revoked principal {ru!r} missing from managed_principals_history ({path})", file=sys.stderr)
+        sys.exit(1)
 ' "$STATE_FILE" "$DAEMON_ID" "$COMPOSE_PROJECT_NAME"
 }
 
@@ -328,11 +408,17 @@ blocked_active = sorted(t for t in live if t[0] in blocked_principals)
 if mode == "verify":
     errors = []
     if reenroll_pending_users:
-        errors.append(f"Principal(s) stuck in REENROLLMENT_PENDING: {sorted(reenroll_pending_users)}")
+        details = []
+        for pu in sorted(reenroll_pending_users):
+            has_scram = pu in live_scram_users
+            has_acl = any(t[0] == f"User:{pu}" for t in live)
+            access_note = "RESIDUAL_ACTIVE_IN_KAFKA" if (has_scram or has_acl) else "NO_LIVE_KAFKA_ACCESS"
+            details.append(f"{pu}(local=REENROLLMENT_PENDING, kafka_access={access_note})")
+        errors.append(f"Principal(s) stuck in REENROLLMENT_PENDING: {details}")
     if missing:
         errors.append(f"Missing {len(missing)} required managed ACL tuple(s): {missing[:5]}")
     if blocked_active:
-        errors.append(f"Revoked/obsolete principal(s) retain {len(blocked_active)} active ACL tuple(s): {blocked_active[:5]}")
+        errors.append(f"Revoked/obsolete/pending principal(s) retain {len(blocked_active)} active ACL tuple(s): {blocked_active[:5]}")
     if excessive:
         errors.append(f"Excessive/stale managed ACL tuple(s) detected ({len(excessive)}): {excessive[:5]}")
     if live_users_text is not None and live_users_text != "__SKIP_USERS__":
@@ -352,6 +438,15 @@ if mode == "verify":
         "active_principals": active_users,
         "revoked_or_obsolete_principals": sorted(revoked_or_pending_users),
     }))
+elif mode == "check_established_kafka_state":
+    # F01: When principal-state.json is absent without an initializing manifest,
+    # verify whether ANY managed non-infra principal already has SCRAM or ACLs in Kafka.
+    found_users = sorted(u for u in current_policy_users if u in live_scram_users)
+    found_acl_users = sorted({t[0][5:] for t in live if t[0] in {f"User:{u}" for u in current_policy_users}})
+    if found_users or found_acl_users:
+        print(f"existing_managed_scram={found_users} existing_managed_acl_principals={found_acl_users}")
+        sys.exit(1)
+    sys.exit(0)
 elif mode == "reconcile_plan":
     out = {
         "add": ["|".join(t) for t in missing],
@@ -467,15 +562,18 @@ apply_single_acl_tuple() {
 }
 
 # Atomically persist schema v2 principal-state.json (0600, O_CREAT|O_EXCL + fsync + replace)
+# Explicitly tracks local lifecycle status separately from observed/compensated Kafka access state (F02).
 save_principal_state() {
     local op_mode="$1"
     local arg1="${2:-}"
     local arg2="${3:-}"
     local arg3="${4:-}"
+    local arg4="${5:-}"
+    local arg5="${6:-}"
     python3 -c '
 import json, os, sys, time
 
-state_path, daemon_id, proj, op_mode, arg1, arg2, arg3 = sys.argv[1:8]
+state_path, daemon_id, proj, op_mode, arg1, arg2, arg3, arg4, arg5 = sys.argv[1:10]
 st = {
     "schema_version": 2,
     "docker_daemon_id": daemon_id,
@@ -497,10 +595,6 @@ st.setdefault("principals", {})
 st.setdefault("revoked_principals", {})
 st.setdefault("managed_principals_history", [])
 st.setdefault("managed_acls", [])
-# Upgrade any v1 revoked_principals into principals map
-for ru, rrec in list(st["revoked_principals"].items()):
-    if ru not in st["principals"]:
-        st["principals"][ru] = {"status": "REVOKED", "reason": rrec.get("reason", "operator_revoked")}
 
 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -510,12 +604,31 @@ def add_history(u):
         st["managed_principals_history"].sort()
 
 if op_mode == "set_status":
-    user, new_status, reason = arg1, arg2, arg3 or "operator_action"
+    user, new_status, reason, kafka_access, comp_detail = arg1, arg2, arg3 or "operator_action", arg4, arg5
     add_history(user)
-    st["principals"][user] = {"status": new_status, "reason": reason, "updated_at_utc": now}
+    if not kafka_access:
+        kafka_access = {
+            "ACTIVE": "VERIFIED_ACTIVE",
+            "REVOKED": "VERIFIED_REVOKED",
+            "REVOCATION_PENDING": "REVOCATION_IN_PROGRESS",
+            "REENROLLMENT_PENDING": "PENDING_PROVISIONING",
+        }.get(new_status, "UNKNOWN")
+    rec = {
+        "status": new_status,
+        "kafka_access_state": kafka_access,
+        "reason": reason,
+        "updated_at_utc": now,
+    }
+    if comp_detail:
+        rec["compensation_detail"] = comp_detail
+    st["principals"][user] = rec
     if new_status in ("REVOCATION_PENDING", "REVOKED"):
-        st["revoked_principals"][user] = {"status": new_status, "reason": reason, "updated_at_utc": now}
-    elif new_status == "ACTIVE":
+        st["revoked_principals"][user] = {
+            "status": new_status,
+            "reason": reason,
+            "updated_at_utc": now,
+        }
+    else:
         st["revoked_principals"].pop(user, None)
 elif op_mode == "commit_verified_apply":
     active_list = json.loads(arg1)
@@ -523,13 +636,26 @@ elif op_mode == "commit_verified_apply":
     desired_acls = json.loads(arg3)
     for u in active_list:
         add_history(u)
-        st["principals"][u] = {"status": "ACTIVE", "updated_at_utc": now}
+        st["principals"][u] = {
+            "status": "ACTIVE",
+            "kafka_access_state": "VERIFIED_ACTIVE",
+            "updated_at_utc": now,
+        }
         st["revoked_principals"].pop(u, None)
     for u in revoked_list:
         add_history(u)
         prev_reason = (st["principals"].get(u) or {}).get("reason", "revoked_or_removed")
-        st["principals"][u] = {"status": "REVOKED", "reason": prev_reason, "updated_at_utc": now}
-        st["revoked_principals"][u] = {"status": "REVOKED", "reason": prev_reason, "updated_at_utc": now}
+        st["principals"][u] = {
+            "status": "REVOKED",
+            "kafka_access_state": "VERIFIED_REVOKED",
+            "reason": prev_reason,
+            "updated_at_utc": now,
+        }
+        st["revoked_principals"][u] = {
+            "status": "REVOKED",
+            "reason": prev_reason,
+            "updated_at_utc": now,
+        }
     st["managed_acls"] = desired_acls
 
 st["updated_at_utc"] = now
@@ -550,7 +676,7 @@ except OSError as exc:
         pass
     print(f"Failed to persist principal-state.json ({state_path}): {exc}", file=sys.stderr)
     sys.exit(1)
-' "$STATE_FILE" "$DAEMON_ID" "$COMPOSE_PROJECT_NAME" "$op_mode" "$arg1" "$arg2" "$arg3"
+' "$STATE_FILE" "$DAEMON_ID" "$COMPOSE_PROJECT_NAME" "$op_mode" "$arg1" "$arg2" "$arg3" "$arg4" "$arg5"
 }
 
 provision_scram_user() {
@@ -621,6 +747,84 @@ is_reserved_infra_principal() {
     esac
 }
 
+# F02: Best-effort compensating cleanup when re-enrollment fails after Kafka mutations.
+# Local JSON state and Kafka metadata are NOT atomic: if SCRAM or ACL mutations already
+# occurred, remove residual Kafka access where feasible and record exact compensation
+# evidence (COMPENSATED_REVOKED vs RESIDUAL_ACCESS_POSSIBLE) while keeping local status
+# REENROLLMENT_PENDING.
+compensate_failed_reenrollment() {
+    local user="$1"
+    local failure_stage="$2"
+    local comp_errors=""
+    local cur_acls="" cur_tuples="" cur_users="" post_users="" post_acls="" rem_tuples=""
+
+    kiq_log_warn "Re-enrollment for '${user}' failed at stage '${failure_stage}'. Local JSON state (REENROLLMENT_PENDING) is not atomic with Kafka metadata; attempting compensating cleanup of partial/unverified Kafka access..."
+
+    # 1. Remove any live ACLs for this principal
+    if cur_acls="$(query_live_acls 2>/dev/null)"; then
+        if cur_tuples="$(_KIQ_ACL_TARGET_USER="$user" run_acl_tuple_engine "user_live_tuples" "$cur_acls" "__SKIP_USERS__" 2>/dev/null)"; then
+            if [ -n "$cur_tuples" ]; then
+                while IFS= read -r tup; do
+                    [ -z "$tup" ] && continue
+                    if ! apply_single_acl_tuple "--remove" "$tup" >/dev/null 2>&1; then
+                        comp_errors="${comp_errors} acl_remove_failed(${tup});"
+                    fi
+                done <<< "$cur_tuples"
+            fi
+        else
+            comp_errors="${comp_errors} acl_parse_failed;"
+        fi
+    else
+        comp_errors="${comp_errors} acl_list_failed;"
+    fi
+
+    # 2. Delete SCRAM credential if present in Kafka
+    if cur_users="$(query_live_users 2>/dev/null)"; then
+        if printf "%s\n" "$cur_users" | grep -Eq "SCRAM credential configs for user-principal '${user}'.*SCRAM-SHA-512"; then
+            if ! delete_scram_user "$user" >/dev/null 2>&1; then
+                comp_errors="${comp_errors} scram_delete_failed;"
+            fi
+        fi
+    else
+        comp_errors="${comp_errors} user_describe_failed;"
+    fi
+
+    # 3. Re-query actual Kafka state to confirm whether Kafka access is absent or residual
+    local kafka_clean=true
+    if post_users="$(query_live_users 2>/dev/null)"; then
+        if printf "%s\n" "$post_users" | grep -Eq "SCRAM credential configs for user-principal '${user}'.*SCRAM-SHA-512"; then
+            kafka_clean=false
+            comp_errors="${comp_errors} residual_scram_remains;"
+        fi
+    else
+        kafka_clean=false
+        comp_errors="${comp_errors} post_user_verify_failed;"
+    fi
+
+    if post_acls="$(query_live_acls 2>/dev/null)"; then
+        if rem_tuples="$(_KIQ_ACL_TARGET_USER="$user" run_acl_tuple_engine "user_live_tuples" "$post_acls" "__SKIP_USERS__" 2>/dev/null)"; then
+            if [ -n "$rem_tuples" ]; then
+                kafka_clean=false
+                comp_errors="${comp_errors} residual_acls_remain;"
+            fi
+        else
+            kafka_clean=false
+            comp_errors="${comp_errors} post_acl_parse_failed;"
+        fi
+    else
+        kafka_clean=false
+        comp_errors="${comp_errors} post_acl_verify_failed;"
+    fi
+
+    if [ "$kafka_clean" = "true" ] && [ -z "$comp_errors" ]; then
+        save_principal_state "set_status" "$user" "REENROLLMENT_PENDING" "reenroll_failed_compensated" "COMPENSATED_REVOKED" "failed_at=${failure_stage}; compensating cleanup removed residual SCRAM and ACLs" 2>/dev/null || true
+        kiq_log_err "COMPENSATION_SUCCEEDED (local_status=REENROLLMENT_PENDING, kafka_access_state=COMPENSATED_REVOKED): failed at '${failure_stage}'; verified residual Kafka SCRAM credential and ACLs removed for '${user}'. Retry '--reenroll-user ${user} --confirm-reenroll ${user}' or finalize '--revoke-user ${user}'."
+    else
+        save_principal_state "set_status" "$user" "REENROLLMENT_PENDING" "reenroll_failed_residual" "RESIDUAL_ACCESS_POSSIBLE" "failed_at=${failure_stage}; compensation_incomplete:${comp_errors}" 2>/dev/null || true
+        kiq_log_err "COMPENSATION_INCOMPLETE (local_status=REENROLLMENT_PENDING, kafka_access_state=RESIDUAL_ACCESS_POSSIBLE): failed at '${failure_stage}'; compensating cleanup could not confirm complete removal (${comp_errors}). Principal '${user}' may STILL hold active Kafka access; run '--revoke-user ${user}' or retry '--reenroll-user ${user} --confirm-reenroll ${user}'."
+    fi
+}
+
 case "$ACTION" in
     revoke)
         if ! [[ "$TARGET_USER" =~ ^[a-z0-9][a-z0-9._-]{1,48}$ ]]; then
@@ -633,10 +837,13 @@ case "$ACTION" in
         fi
 
         # R12 Step 1: Persist REVOCATION_PENDING BEFORE mutating Kafka credentials/ACLs!
-        save_principal_state "set_status" "$TARGET_USER" "REVOCATION_PENDING" "operator_revoked" || exit 1
+        save_principal_state "set_status" "$TARGET_USER" "REVOCATION_PENDING" "operator_revoked" "REVOCATION_IN_PROGRESS" || exit 1
 
-        # R12 Step 2: Delete SCRAM-SHA-512 credential (if failure occurs, REVOCATION_PENDING stays on disk)
-        delete_scram_user "$TARGET_USER" || exit 1
+        # R12/F02 Step 2: Delete SCRAM-SHA-512 credential if present (idempotent on compensated pending principals)
+        pre_users="$(query_live_users)" || exit 1
+        if printf "%s\n" "$pre_users" | grep -Eq "SCRAM credential configs for user-principal '${TARGET_USER}'.*SCRAM-SHA-512"; then
+            delete_scram_user "$TARGET_USER" || exit 1
+        fi
 
         # R12 Step 3: Remove EVERY live ACL for this principal (fail-closed)
         acl_list="$(query_live_acls)" || exit 1
@@ -662,7 +869,7 @@ case "$ACTION" in
         fi
 
         # R12 Step 5: Finalize REVOKED only after verified Kafka state
-        save_principal_state "set_status" "$TARGET_USER" "REVOKED" "operator_revoked" || exit 1
+        save_principal_state "set_status" "$TARGET_USER" "REVOKED" "operator_revoked" "VERIFIED_REVOKED" || exit 1
         kiq_log_ok "Durably revoked & verified absence of SCRAM credential and ACLs for principal '${TARGET_USER}'"
         exit 0
         ;;
@@ -705,8 +912,23 @@ if cur_status not in ("REVOKED", "REVOCATION_PENDING", "REENROLLMENT_PENDING"):
     sys.exit(1)
 ' "$POLICY_JSON" "$STATE_FILE" "$TARGET_USER"
 
-        # R12 Step 1: Persist REENROLLMENT_PENDING BEFORE mutating credentials or Kafka!
-        save_principal_state "set_status" "$TARGET_USER" "REENROLLMENT_PENDING" "operator_reenroll" || exit 1
+        # R12/F02 Step 1: Persist REENROLLMENT_PENDING BEFORE mutating credentials or Kafka!
+        save_principal_state "set_status" "$TARGET_USER" "REENROLLMENT_PENDING" "operator_reenroll" "PENDING_PROVISIONING" || exit 1
+
+        # F02 Step 1b: Reconcile any residual Kafka SCRAM/ACLs from an earlier interrupted re-enrollment
+        # cleanly BEFORE rotating credentials and installing fresh policy ACLs.
+        pre_re_acls="$(query_live_acls)" || { compensate_failed_reenrollment "$TARGET_USER" "pre_reconcile_acls"; exit 1; }
+        pre_re_tuples="$(_KIQ_ACL_TARGET_USER="$TARGET_USER" run_acl_tuple_engine "user_live_tuples" "$pre_re_acls" "__SKIP_USERS__")" || { compensate_failed_reenrollment "$TARGET_USER" "pre_reconcile_parse"; exit 1; }
+        if [ -n "$pre_re_tuples" ]; then
+            while IFS= read -r tup; do
+                [ -z "$tup" ] && continue
+                apply_single_acl_tuple "--remove" "$tup" || { compensate_failed_reenrollment "$TARGET_USER" "pre_reconcile_remove_acl"; exit 1; }
+            done <<< "$pre_re_tuples"
+        fi
+        pre_re_users="$(query_live_users)" || { compensate_failed_reenrollment "$TARGET_USER" "pre_reconcile_users"; exit 1; }
+        if printf "%s\n" "$pre_re_users" | grep -Eq "SCRAM credential configs for user-principal '${TARGET_USER}'.*SCRAM-SHA-512"; then
+            delete_scram_user "$TARGET_USER" || { compensate_failed_reenrollment "$TARGET_USER" "pre_reconcile_delete_scram"; exit 1; }
+        fi
 
         # R12 Step 2: Rotate credential & client properties cleanly
         python3 -c '
@@ -757,32 +979,38 @@ p_dir = os.path.join(clients_dir, "by-principal", user)
 if os.path.isdir(p_dir):
     write_secret(os.path.join(p_dir, f"{user}.properties"), props(os.path.join(p_dir, "truststore.p12")))
     write_secret(os.path.join(p_dir, "client.properties"), props("/kiq-client-secrets/truststore.p12"))
-' "$CREDS_FILE" "$SECRETS_DIR" "$TARGET_USER"
+' "$CREDS_FILE" "$SECRETS_DIR" "$TARGET_USER" || { compensate_failed_reenrollment "$TARGET_USER" "rotate_credentials"; exit 1; }
 
-        # R12 Step 3: Provision new SCRAM credential & required policy ACLs
-        provision_scram_user "$TARGET_USER" || exit 1
-        desired_user_tuples="$(_KIQ_ACL_TARGET_USER="$TARGET_USER" run_acl_tuple_engine "user_desired_tuples" "" "__SKIP_USERS__")" || exit 1
+        # R12/F02 Step 3: Provision new SCRAM credential & required policy ACLs (with compensating cleanup on ANY failure!)
+        provision_scram_user "$TARGET_USER" || { compensate_failed_reenrollment "$TARGET_USER" "provision_scram"; exit 1; }
+        desired_user_tuples="$(_KIQ_ACL_TARGET_USER="$TARGET_USER" run_acl_tuple_engine "user_desired_tuples" "" "__SKIP_USERS__")" || { compensate_failed_reenrollment "$TARGET_USER" "compute_desired_acls"; exit 1; }
         while IFS= read -r tup; do
             [ -z "$tup" ] && continue
-            apply_single_acl_tuple "--add" "$tup" || exit 1
+            apply_single_acl_tuple "--add" "$tup" || { compensate_failed_reenrollment "$TARGET_USER" "add_acl"; exit 1; }
         done <<< "$desired_user_tuples"
 
-        # R12/R14 Step 4: Re-query actual Kafka state BEFORE finalizing ACTIVE!
-        post_users="$(query_live_users)" || exit 1
+        # R12/R14/F02 Step 4: Re-query actual Kafka state BEFORE finalizing ACTIVE!
+        post_users="$(query_live_users)" || { compensate_failed_reenrollment "$TARGET_USER" "post_verify_users"; exit 1; }
         if ! printf "%s\n" "$post_users" | grep -Eq "SCRAM credential configs for user-principal '${TARGET_USER}'.*SCRAM-SHA-512"; then
-            kiq_log_err "Post-reenrollment verification FAILED: SCRAM-SHA-512 credential absent for '${TARGET_USER}' (remains REENROLLMENT_PENDING)"
+            kiq_log_err "Post-reenrollment verification FAILED: SCRAM-SHA-512 credential absent for '${TARGET_USER}'"
+            compensate_failed_reenrollment "$TARGET_USER" "post_verify_scram_missing"
             exit 1
         fi
-        post_acls="$(query_live_acls)" || exit 1
-        actual_user_tuples="$(_KIQ_ACL_TARGET_USER="$TARGET_USER" run_acl_tuple_engine "user_live_tuples" "$post_acls" "__SKIP_USERS__")" || exit 1
+        post_acls="$(query_live_acls)" || { compensate_failed_reenrollment "$TARGET_USER" "post_verify_acls"; exit 1; }
+        actual_user_tuples="$(_KIQ_ACL_TARGET_USER="$TARGET_USER" run_acl_tuple_engine "user_live_tuples" "$post_acls" "__SKIP_USERS__")" || { compensate_failed_reenrollment "$TARGET_USER" "post_verify_acl_parse"; exit 1; }
         if [ "$actual_user_tuples" != "$desired_user_tuples" ]; then
-            kiq_log_err "Post-reenrollment verification FAILED: live ACLs for '${TARGET_USER}' do not match policy (remains REENROLLMENT_PENDING)"
+            kiq_log_err "Post-reenrollment verification FAILED: live ACLs for '${TARGET_USER}' do not match policy"
+            compensate_failed_reenrollment "$TARGET_USER" "post_verify_acl_mismatch"
             exit 1
         fi
 
-        # R12 Step 5: Finalize ACTIVE only after verification succeeds
-        save_principal_state "set_status" "$TARGET_USER" "ACTIVE" "operator_reenroll" || exit 1
-        kiq_log_ok "Explicitly re-enrolled and verified principal '${TARGET_USER}' (status=ACTIVE)"
+        # R12/F02 Step 5: Finalize ACTIVE only after verification succeeds; if state persistence fails,
+        # immediately compensate in Kafka so unrecorded active access is not silently left behind!
+        if ! save_principal_state "set_status" "$TARGET_USER" "ACTIVE" "operator_reenroll" "VERIFIED_ACTIVE"; then
+            compensate_failed_reenrollment "$TARGET_USER" "persist_active_state"
+            exit 1
+        fi
+        kiq_log_ok "Explicitly re-enrolled and verified principal '${TARGET_USER}' (local_status=ACTIVE, kafka_access_state=VERIFIED_ACTIVE)"
         exit 0
         ;;
 
@@ -801,8 +1029,22 @@ if os.path.isdir(p_dir):
     apply)
         kiq_sec_assert_permissions "$CREDS_FILE" "file"
 
-        # 1. Inspect current live ACLs & SCRAM users and compute reconciliation plan
+        # 1. Inspect current live ACLs & SCRAM users (read-only) BEFORE any mutation
         acl_list="$(query_live_acls)" || exit 1
+        existing_users="$(query_live_users)" || exit 1
+
+        # F01: If principal-state.json is missing AND environment manifest is not in
+        # 'initializing' state, fail closed if Kafka already holds ANY managed SCRAM
+        # credentials or managed ACLs (prevents recreating revoked credentials after
+        # durable principal-state loss).
+        if [ ! -e "$STATE_FILE" ] && [ "$ENV_MANIFEST_STATE" != "initializing" ]; then
+            est_evidence=""
+            if ! est_evidence="$(run_acl_tuple_engine "check_established_kafka_state" "$acl_list" "$existing_users" 2>&1)"; then
+                print_missing_principal_state_recovery "established Kafka state detected (${est_evidence})"
+                exit 1
+            fi
+        fi
+
         plan_json="$(run_acl_tuple_engine "reconcile_plan" "$acl_list" "__SKIP_USERS__")" || exit 1
 
         # R12: Fail closed if ANY principal is stuck in REENROLLMENT_PENDING (never silently activate!)
@@ -819,8 +1061,6 @@ if os.path.isdir(p_dir):
         active_json="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["active"]))' "$plan_json")"
         revoked_json="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["revoked_or_pending"]))' "$plan_json")"
         desired_json="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["desired"]))' "$plan_json")"
-
-        existing_users="$(query_live_users)" || exit 1
 
         # 2. Provision missing SCRAM credentials ONLY for ACTIVE users (never overwrite existing, never recreate revoked!)
         while IFS= read -r u; do
