@@ -1,0 +1,36 @@
+# ==============================================================================
+# KIQ-PR03 Declarative Principal & Application Namespace Policy (Example Fixture)
+# ==============================================================================
+# Generic namespace isolation fixture (no dependency on external app repositories).
+# Rules:
+#   - Application principals NEVER receive super-user status.
+#   - Every namespace prefix must end with '.' or '-' and must not collide.
+#   - Credentials are generated outside Git per environment by security-bootstrap.sh
+#     and provisioned idempotently into Kafka KRaft metadata by acl-bootstrap.sh.
+# ==============================================================================
+schema_version: 1
+
+system_principals:
+  admin: kiq-admin
+  broker: kiq-broker
+  operator: kiq-operator
+  readiness: kiq-readiness
+  monitor: kiq-monitor
+
+readiness_scope:
+  topic_prefix: kiq-readiness-probe-
+  consumer_group_prefix: kiq-readiness-probe-
+
+applications:
+  app-a:
+    producer_principal: app-a-producer
+    consumer_principal: app-a-consumer
+    topic_prefix: app-a.
+    consumer_group_prefix: app-a.
+    transactional_id_prefix: app-a.
+  app-b:
+    producer_principal: app-b-producer
+    consumer_principal: app-b-consumer
+    topic_prefix: app-b.
+    consumer_group_prefix: app-b.
+    transactional_id_prefix: app-b.

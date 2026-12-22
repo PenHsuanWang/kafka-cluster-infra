@@ -25,6 +25,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/environment.sh
+. "${SCRIPT_DIR}/lib/environment.sh"
+# shellcheck source=scripts/lib/security.sh
+. "${SCRIPT_DIR}/lib/security.sh"
 
 OUTPUT_JSON=false
 CORE_ONLY="${PREFLIGHT_CORE_ONLY:-false}"
@@ -193,6 +197,7 @@ if ! DOCKER_INFO_RAW="$(kiq_docker_timeout "$COMMAND_TIMEOUT_SECONDS" \
 fi
 
 IFS='|' read -r D_OSTYPE D_ARCH D_NCPU D_MEM_BYTES D_ROOT_DIR D_DRIVER D_OS <<< "$DOCKER_INFO_RAW"
+DAEMON_UUID="$(kiq_get_docker_daemon_id 2>/dev/null || true)"
 
 # Resolve effective Docker endpoint strictly by Docker CLI precedence (R14):
 #   1. Explicit DOCKER_CONTEXT (passed via --context to kiq_docker) -> must inspect context
@@ -489,8 +494,17 @@ else
     PORT_CONFLICTS=""
     REMOTE_HOST_PORT_UNVERIFIED=false
     if [ "$KAFKA_RUNTIME" = "kraft" ]; then
-        # KRaft publishes only external broker + loopback JMX (+ UI/JMX Exporter when not --core-only)
-        CHECK_PORT_SPECS="
+        if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+            # Secure KRaft publishes ONLY external SASL_SSL broker ports (unauthenticated JMX/UI/exporter disabled by default)
+            CHECK_PORT_SPECS="
+EXTERNAL_KAFKA_1_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_1_PORT}
+EXTERNAL_KAFKA_2_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_2_PORT}
+EXTERNAL_KAFKA_3_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_3_PORT}
+"
+            EXPECTED_PORT_COUNT=3
+        else
+            # Plaintext KRaft publishes external broker + loopback JMX (+ UI/JMX Exporter when not --core-only)
+            CHECK_PORT_SPECS="
 EXTERNAL_KAFKA_1_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_1_PORT}
 EXTERNAL_KAFKA_2_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_2_PORT}
 EXTERNAL_KAFKA_3_PORT:${KAFKA_EXTERNAL_BIND_ADDRESS}:${EXTERNAL_KAFKA_3_PORT}
@@ -498,13 +512,14 @@ KAFKA_1_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_1_JMX_HOST_PORT}
 KAFKA_2_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_2_JMX_HOST_PORT}
 KAFKA_3_JMX_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_3_JMX_HOST_PORT}
 "
-        EXPECTED_PORT_COUNT=6
-        if [ "$CORE_ONLY" != "true" ]; then
-            CHECK_PORT_SPECS="${CHECK_PORT_SPECS}
+            EXPECTED_PORT_COUNT=6
+            if [ "$CORE_ONLY" != "true" ]; then
+                CHECK_PORT_SPECS="${CHECK_PORT_SPECS}
 KAFKA_UI_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${KAFKA_UI_HOST_PORT}
 JMX_EXPORTER_HOST_PORT:${LOCAL_ADMIN_BIND_ADDRESS}:${JMX_EXPORTER_HOST_PORT}
 "
-            EXPECTED_PORT_COUNT=8
+                EXPECTED_PORT_COUNT=8
+            fi
         fi
     else
         CHECK_PORT_SPECS="
@@ -633,9 +648,54 @@ for line in rows.splitlines():
     fi
 fi
 
-# 12. Security boundary warning for non-loopback PLAINTEXT bindings
-if [ "$KAFKA_EXTERNAL_BIND_ADDRESS" != "127.0.0.1" ] || [ "$LOCAL_ADMIN_BIND_ADDRESS" != "127.0.0.1" ]; then
-    record_check "security_boundary" "WARNING" "Non-loopback bind configured (external=${KAFKA_EXTERNAL_BIND_ADDRESS}, admin=${LOCAL_ADMIN_BIND_ADDRESS}). PR01 uses unencrypted/unauthenticated PLAINTEXT; restrict to trusted private networks only."
+# 12. Cross-environment manifest collision & security boundary check (WP03.1, WP03.4)
+if [ -n "${DAEMON_UUID:-}" ]; then
+    if env_col_msg="$(kiq_env_check_cross_env_collisions "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME" 2>&1)"; then
+        :
+    else
+        record_check "environment_isolation" "FATAL" "${env_col_msg}"
+    fi
+fi
+
+if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+    if ! command -v openssl >/dev/null 2>&1; then
+        record_check "security_boundary" "FATAL" "KAFKA_SECURITY_MODE=sasl_ssl requires 'openssl' for TLS certificate lifecycle validation"
+    else
+        sec_check_ok=true
+        if [ -n "${DAEMON_UUID:-}" ]; then
+            pf_sec_dir="$(kiq_sec_env_secrets_dir "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME")"
+            if [ -e "$pf_sec_dir" ] || [ -L "$pf_sec_dir" ]; then
+                if ! pf_sec_err="$(kiq_sec_validate_environment_security "$pf_sec_dir" "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME" 2>&1)"; then
+                    record_check "security_material" "FATAL" "Existing environment security material failed validation: $(printf "%s" "$pf_sec_err" | head -n 1)"
+                    sec_check_ok=false
+                else
+                    # R15 + F03: Verify actual container runtime UID/GID secret read access across all 6 nodes.
+                    # Passes "qualification" mode so test hooks (KIQ_SEC_CONTAINER_ACCESS_CMD) can NEVER
+                    # produce genuine live PASS evidence during qualification!
+                    c_acc_out="" c_acc_rc=0
+                    c_acc_out="$(kiq_sec_verify_container_secret_access "$pf_sec_dir" "qualification" 2>&1)" || c_acc_rc=$?
+                    if [ "$c_acc_rc" -eq 0 ]; then
+                        record_check "container_secret_access" "PASS" "Live container runtime confirmed read access to mounted secret files across all 6 nodes ($(printf "%s" "$c_acc_out" | tail -n 1))"
+                    elif [ "$c_acc_rc" -eq 3 ]; then
+                        record_check "container_secret_access" "UNKNOWN" "Container runtime secret read-access check BLOCKED (image not locally cached; evidence_source=live_runtime_blocked)"
+                    elif [ "$c_acc_rc" -eq 4 ]; then
+                        record_check "container_secret_access" "UNKNOWN" "Container secret access test hook rejected for qualification (evidence_source=mock_test_hook_rejected; live container verification remains BLOCKED)"
+                    else
+                        record_check "container_secret_access" "FATAL" "Container runtime cannot read mounted secret files: $(printf "%s" "$c_acc_out" | head -n 1)"
+                        sec_check_ok=false
+                    fi
+                fi
+            elif kiq_sec_is_environment_initialized "$DAEMON_UUID" "$COMPOSE_PROJECT_NAME"; then
+                record_check "security_material" "FATAL" "Initialized secure environment '${COMPOSE_PROJECT_NAME}' is missing security material at '${pf_sec_dir}' (refusing silent CA regeneration)"
+                sec_check_ok=false
+            fi
+        fi
+        if [ "$sec_check_ok" = "true" ]; then
+            record_check "security_boundary" "PASS" "Secure KRaft mode active (CONTROLLER:SSL mTLS, INTERNAL/EXTERNAL:SASL_SSL SCRAM-SHA-512, StandardAuthorizer deny-by-default; bind=${KAFKA_EXTERNAL_BIND_ADDRESS})"
+        fi
+    fi
+elif [ "$KAFKA_EXTERNAL_BIND_ADDRESS" != "127.0.0.1" ] || [ "$LOCAL_ADMIN_BIND_ADDRESS" != "127.0.0.1" ]; then
+    record_check "security_boundary" "WARNING" "Non-loopback bind configured (external=${KAFKA_EXTERNAL_BIND_ADDRESS}, admin=${LOCAL_ADMIN_BIND_ADDRESS}). PLAINTEXT is unencrypted/unauthenticated; restrict to trusted private networks only."
 else
     record_check "security_boundary" "PASS" "Conservative loopback bind addresses active (127.0.0.1); PLAINTEXT not exposed externally"
 fi

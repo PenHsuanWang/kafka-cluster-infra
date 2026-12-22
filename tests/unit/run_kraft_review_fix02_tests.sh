@@ -998,7 +998,7 @@ printf "FORMATTED|AbCdEfGhIjKlMnOpQrStUv|%s|1\n" "$nid"
 '
 
 make_mock_bin "$F01_DIR" "docker" '
-printf "RT=%s %s\n" "${KAFKA_RUNTIME:-unset}" "$*" >> "'"${F01_LOG}"'"
+printf "RT=%s %s\n" "${KAFKA_RUNTIME:-unset}" "$*" >> "${MOCK_F01_LOG_FILE:-'"${F01_LOG}"'}"
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "2.30.0"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "show" ]; then echo "desktop-linux"; exit 0; fi
 if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then echo "unix:///var/run/docker.sock"; exit 0; fi
@@ -1100,11 +1100,16 @@ fi
 exit 0
 '
 
-# KRF2_F01_1: Simultaneous ZooKeeper and KRaft startup against the same Compose project cannot both mutate
-# Direction A: ZooKeeper holds lock -> concurrent KRaft start rejected before any KRaft up -d
+# KRF2_F01_1 (D01): Simultaneous ZooKeeper and KRaft startup against the same Compose project cannot both mutate.
+# Preserve independent Docker command logs for BOTH directions (never clear Direction A evidence before verifying it).
+F01_LOG_A="${F01_DIR}/docker_dir_a.log"
+F01_LOG_B="${F01_DIR}/docker_dir_b.log"
+: > "$F01_LOG_A"
+: > "$F01_LOG_B"
+
+# Direction A: ZooKeeper holds lock -> concurrent KRaft start rejected before any KRaft mutation
 rm -f "${F01_DIR}/zk_holding_lock"
-: > "$F01_LOG"
-MOCK_F01_SLOW_ZK=1 MOCK_F01_PS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+MOCK_F01_LOG_FILE="$F01_LOG_A" MOCK_F01_SLOW_ZK=1 MOCK_F01_PS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
     KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f01-shared" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
     "${REPO_ROOT}/scripts/start-cluster.sh" --core-only >/dev/null 2>&1 &
 zk_bg_pid=$!
@@ -1114,20 +1119,18 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
 done
 f01_kraft_rc=0
 f01_kraft_out=""
-f01_kraft_out="$(KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+f01_kraft_out="$(MOCK_F01_LOG_FILE="$F01_LOG_A" KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
     KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f01-shared" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
     "${REPO_ROOT}/scripts/start-cluster.sh" --core-only 2>&1)" || f01_kraft_rc=$?
 wait "$zk_bg_pid" || true
 
-# Direction B: KRaft holds lock -> concurrent ZooKeeper start rejected before any ZooKeeper up -d
+# Direction B: KRaft holds lock -> concurrent ZooKeeper start rejected before any ZooKeeper mutation
 mkdir -p "${F01_STATE}/identities/daemon-f01"
 cat > "${F01_STATE}/identities/daemon-f01/f01-kraft-proj.json" <<EOF
 {"schema_version":1,"runtime_mode":"kraft","docker_daemon_id":"daemon-f01","project":"f01-kraft-proj","repo_root":"${REPO_ROOT}","cluster_id":"AbCdEfGhIjKlMnOpQrStUv","initialized":true}
 EOF
 rm -f "${F01_DIR}/kraft_holding_lock"
-F01_LOG_B="${F01_DIR}/docker_b.log"
-: > "$F01_LOG"
-MOCK_F01_SLOW_KRAFT=1 MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+MOCK_F01_LOG_FILE="$F01_LOG_B" MOCK_F01_SLOW_KRAFT=1 MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
     KIQ_KRAFT_STORAGE_INSPECT_CMD="${F01_DIR}/inspect-f01" \
     KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f01-kraft-proj" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
     "${REPO_ROOT}/scripts/start-cluster.sh" --core-only >/dev/null 2>&1 &
@@ -1138,48 +1141,59 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
 done
 f01_zk_rc=0
 f01_zk_out=""
-f01_zk_out="$(KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+f01_zk_out="$(MOCK_F01_LOG_FILE="$F01_LOG_B" KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
     KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f01-kraft-proj" PREFLIGHT_SKIP_HOST_PORT_BIND_TEST=true \
     "${REPO_ROOT}/scripts/start-cluster.sh" --core-only 2>&1)" || f01_zk_rc=$?
-cp "$F01_LOG" "$F01_LOG_B"
 wait "$kr_bg_pid" || true
 
 if [ -f "${F01_DIR}/zk_holding_lock" ] && [ "$f01_kraft_rc" -ne 0 ] && \
    printf "%s" "$f01_kraft_out" | grep -q "lifecycle/initialization lock already held" && \
+   ! grep -Eq "RT=kraft .*(up -d|stop|down|volume rm)" "$F01_LOG_A" && \
    [ -f "${F01_DIR}/kraft_holding_lock" ] && [ "$f01_zk_rc" -ne 0 ] && \
    printf "%s" "$f01_zk_out" | grep -q "lifecycle/initialization lock already held" && \
-   ! grep -q "RT=zookeeper .*up -d" "$F01_LOG_B" && \
+   ! grep -Eq "RT=zookeeper .*(up -d|stop|down|volume rm)" "$F01_LOG_B" && \
    [ ! -e "${F01_STATE}/identities/daemon-f01/f01-shared.init.lock" ] && \
    [ ! -e "${F01_STATE}/identities/daemon-f01/f01-kraft-proj.init.lock" ]; then
-    pass_test "KRF2_F01_1" "Simultaneous ZooKeeper and KRaft startup against same project serialized in both directions (zero dual mutation)"
+    pass_test "KRF2_F01_1" "Simultaneous ZooKeeper and KRaft startup serialized with independent logs and zero unauthorized mutation in both directions"
 else
     fail_test "KRF2_F01_1" "Cross-runtime startup serialization failed (kraft_rc=${f01_kraft_rc}, zk_rc=${f01_zk_rc})"
 fi
 
-# KRF2_F01_2: Conflicting cross-mode down and purge operations rejected (both under lock contention and under ownership guard)
+# KRF2_F01_2 (D02): Conflicting cross-mode down and purge rejected with exact Cross-mode ownership reason & zero mutations
+F01_LOG_C="${F01_DIR}/docker_xmode_ops.log"
+: > "$F01_LOG_C"
 f01_2_ok=true
-: > "$F01_LOG"
-# ZooKeeper down & purge against KRaft project (under lock -> cross-mode ownership rejection, zero mutations)
-MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+out_zk_down=""; rc_zk_down=0
+out_zk_down="$(MOCK_F01_LOG_FILE="$F01_LOG_C" MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
     KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f01-kraft-proj" \
-    "${REPO_ROOT}/scripts/stop-cluster.sh" down >/dev/null 2>&1 && f01_2_ok=false
-MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" down 2>&1)" || rc_zk_down=$?
+[ "$rc_zk_down" -ne 0 ] && printf "%s" "$out_zk_down" | grep -q "Cross-mode" || f01_2_ok=false
+
+out_zk_purge=""; rc_zk_purge=0
+out_zk_purge="$(MOCK_F01_LOG_FILE="$F01_LOG_C" MOCK_F01_PS=kraft MOCK_F01_VOLS=kraft KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
     KAFKA_RUNTIME=zookeeper COMPOSE_PROJECT_NAME="f01-kraft-proj" \
-    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "f01-kraft-proj" >/dev/null 2>&1 && f01_2_ok=false
-# KRaft down & purge against ZooKeeper project (under lock -> cross-mode ownership rejection, zero mutations)
-MOCK_F01_PS=zk MOCK_F01_VOLS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "f01-kraft-proj" 2>&1)" || rc_zk_purge=$?
+[ "$rc_zk_purge" -ne 0 ] && printf "%s" "$out_zk_purge" | grep -q "Cross-mode" || f01_2_ok=false
+
+out_kr_down=""; rc_kr_down=0
+out_kr_down="$(MOCK_F01_LOG_FILE="$F01_LOG_C" MOCK_F01_PS=zk MOCK_F01_VOLS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
     KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f01-zk-proj" \
-    "${REPO_ROOT}/scripts/stop-cluster.sh" down >/dev/null 2>&1 && f01_2_ok=false
-MOCK_F01_PS=zk MOCK_F01_VOLS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
+    "${REPO_ROOT}/scripts/stop-cluster.sh" down 2>&1)" || rc_kr_down=$?
+[ "$rc_kr_down" -ne 0 ] && printf "%s" "$out_kr_down" | grep -q "Cross-mode" || f01_2_ok=false
+
+out_kr_purge=""; rc_kr_purge=0
+out_kr_purge="$(MOCK_F01_LOG_FILE="$F01_LOG_C" MOCK_F01_PS=zk MOCK_F01_VOLS=zk KIQ_DOCKER_BIN="${F01_DIR}/docker" KIQ_STATE_DIR="$F01_STATE" \
     KAFKA_RUNTIME=kraft COMPOSE_PROJECT_NAME="f01-zk-proj" \
-    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "f01-zk-proj" >/dev/null 2>&1 && f01_2_ok=false
-grep -Eq " down|volume rm" "$F01_LOG" && f01_2_ok=false
+    "${REPO_ROOT}/scripts/stop-cluster.sh" purge --confirm-project "f01-zk-proj" 2>&1)" || rc_kr_purge=$?
+[ "$rc_kr_purge" -ne 0 ] && printf "%s" "$out_kr_purge" | grep -q "Cross-mode" || f01_2_ok=false
+
+grep -Eq " down|volume rm| stop" "$F01_LOG_C" && f01_2_ok=false
 [ ! -e "${F01_STATE}/identities/daemon-f01/f01-kraft-proj.init.lock" ] || f01_2_ok=false
 [ ! -e "${F01_STATE}/identities/daemon-f01/f01-zk-proj.init.lock" ] || f01_2_ok=false
 if [ "$f01_2_ok" = "true" ]; then
-    pass_test "KRF2_F01_2" "Conflicting cross-mode down and purge rejected in both directions under lifecycle lock (zero mutations)"
+    pass_test "KRF2_F01_2" "Conflicting cross-mode down and purge rejected with exact Cross-mode ownership errors and zero mutations"
 else
-    fail_test "KRF2_F01_2" "Cross-mode down/purge allowed mutation or leaked lifecycle lock"
+    fail_test "KRF2_F01_2" "Cross-mode down/purge rejection lacked exact reason or performed mutation"
 fi
 
 # ==============================================================================

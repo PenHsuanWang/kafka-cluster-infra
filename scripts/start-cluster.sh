@@ -28,6 +28,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${SCRIPT_DIR}/lib/runtime.sh"
 # shellcheck source=scripts/lib/kraft-storage.sh
 . "${SCRIPT_DIR}/lib/kraft-storage.sh"
+# shellcheck source=scripts/lib/environment.sh
+. "${SCRIPT_DIR}/lib/environment.sh"
+# shellcheck source=scripts/lib/security.sh
+. "${SCRIPT_DIR}/lib/security.sh"
 
 _START_LOCK_RELEASED=false
 on_start_exit() {
@@ -195,8 +199,14 @@ wait_for_kraft_quorum() {
                 cmd_t="$rem"
             fi
 
+            local ctrl_ep="localhost:9093"
+            local -a ctrl_sec_args=()
+            if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+                ctrl_ep="${svc}:9093"
+                ctrl_sec_args=(--command-config /etc/kafka/secrets/controller-admin.properties)
+            fi
             if status_out="$(kiq_compose_timeout "$cmd_t" exec -T "$svc" \
-                kafka-metadata-quorum --bootstrap-controller "localhost:9093" describe --status 2>&1)"; then
+                kafka-metadata-quorum --bootstrap-controller "$ctrl_ep" ${ctrl_sec_args[@]+"${ctrl_sec_args[@]}"} describe --status 2>&1)"; then
                 if parsed_ok="$(python3 -c '
 import json, re, sys
 raw, exp_cid = sys.argv[1], sys.argv[2]
@@ -284,7 +294,13 @@ wait_for_kafka_brokers() {
                 cmd_t="$rem"
             fi
 
-            if api_out="$(kiq_compose_timeout "$cmd_t" exec -T "$svc" kafka-broker-api-versions --bootstrap-server "localhost:${port}" 2>/dev/null)"; then
+            local brk_ep="localhost:${port}"
+            local -a brk_sec_args=()
+            if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+                brk_ep="${svc}:${port}"
+                brk_sec_args=(--command-config /etc/kafka/secrets/broker-admin.properties)
+            fi
+            if api_out="$(kiq_compose_timeout "$cmd_t" exec -T "$svc" kafka-broker-api-versions --bootstrap-server "$brk_ep" ${brk_sec_args[@]+"${brk_sec_args[@]}"} 2>/dev/null)"; then
                 ids="$(printf "%s\n" "$api_out" | awk 'match($0, /\(id: ([0-9]+)/) { s=substr($0, RSTART+5, RLENGTH-5); print s }' | sort -nu | tr '\n' ' ')"
                 if [ -n "$ids" ]; then
                     kafka_ready=$((kafka_ready + 1))
@@ -348,8 +364,27 @@ _KIQ_KRAFT_LOCK_HELD_BY_LIFECYCLE_SCRIPT="true"
 kiq_kraft_acquire_lifecycle_lock "$lifecycle_daemon_id" "$COMPOSE_PROJECT_NAME" "start" || fail_stage "$CURRENT_STAGE" "Failed to acquire project lifecycle lock (concurrent operation or stale lock)"
 
 CURRENT_STAGE="3.compose_validation"
+# R03: Verify project & cross-mode ownership BEFORE mutating environment manifest or secrets!
+kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project or cross-mode ownership verification failed before environment mutation"
+
+# Prepare or validate persistent environment manifest under the lock (R03: rejects silent adoption,
+# relabeling, security downgrade, malformed sibling manifests, and foreign KRaft Cluster ID)
+kiq_env_prepare_manifest "$lifecycle_daemon_id" "" "true" || fail_stage "$CURRENT_STAGE" "Environment manifest validation or cross-environment isolation check failed"
+
+# Secure KRaft mode prepares/validates TLS & secret material BEFORE Compose validation & startup (WP03.3, R04)
+# and defaults to core-only (no unauthenticated auxiliary UI/JMX started by default; WP03.8, EC15)
+if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+    CORE_ONLY=true
+    KIQ_ENV_SECRETS_DIR="$(kiq_sec_env_secrets_dir "$lifecycle_daemon_id" "$COMPOSE_PROJECT_NAME")"
+    export KIQ_ENV_SECRETS_DIR
+    sec_policy_path="${KIQ_PRINCIPALS_POLICY_FILE}"
+    [ ! -f "$sec_policy_path" ] && [ -f "${KIQ_REPO_ROOT}/${sec_policy_path}" ] && sec_policy_path="${KIQ_REPO_ROOT}/${sec_policy_path}"
+    sec_policy_json="$(kiq_sec_parse_principals_policy "$sec_policy_path")" || fail_stage "$CURRENT_STAGE" "Invalid principals policy '${KIQ_PRINCIPALS_POLICY_FILE}'"
+    kiq_sec_generate_environment_material "$KIQ_ENV_SECRETS_DIR" "$lifecycle_daemon_id" "$COMPOSE_PROJECT_NAME" "false" "$sec_policy_json" || fail_stage "$CURRENT_STAGE" "Failed to prepare environment TLS/security material"
+    kiq_sec_validate_environment_security "$KIQ_ENV_SECRETS_DIR" "$lifecycle_daemon_id" "$COMPOSE_PROJECT_NAME" || fail_stage "$CURRENT_STAGE" "Environment TLS/security material failed validation"
+fi
+
 kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" config --quiet || fail_stage "$CURRENT_STAGE" "Effective Compose configuration is invalid"
-kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Project or cross-mode ownership verification failed"
 kiq_log_ok "Lifecycle lock acquired; Compose configuration and cross-mode project ownership verified"
 
 # Stage 4: Execute resource and storage preflight (propagate --core-only consistently, R05)
@@ -370,6 +405,8 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     kiq_log_info "[Stage 5] Verifying/initializing persistent KRaft Cluster ID and storage under lifecycle lock..."
     kiq_verify_project_identity || fail_stage "$CURRENT_STAGE" "Cross-mode project ownership revalidation failed under lock"
     kiq_kraft_prepare_identity_and_storage || fail_stage "$CURRENT_STAGE" "KRaft persistent identity or storage safety verification failed"
+    # R03: Verify prepared KRaft Cluster ID matches existing environment manifest BEFORE starting any container!
+    kiq_env_enforce_existing_manifest_if_present "$lifecycle_daemon_id" "$KRAFT_CLUSTER_ID" || fail_stage "$CURRENT_STAGE" "Environment manifest Cluster ID mismatch detected before container startup"
     kiq_log_ok "KRaft Cluster ID verified (cluster_id=${KRAFT_CLUSTER_ID}, first_init=${KIQ_KRAFT_FIRST_INIT})"
 
     CURRENT_STAGE="6.start_kraft_controllers"
@@ -415,7 +452,18 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     CURRENT_STAGE="10.confirm_kraft_storage"
     kiq_log_info "[Stage 10] Confirming persistent KRaft node metadata across all 6 volumes..."
     kiq_kraft_confirm_initialized || fail_stage "$CURRENT_STAGE" "Post-init verification of KRaft meta.properties failed"
+    # R03: Record verified Cluster ID while keeping state=initializing until ACL bootstrap, strict health & readiness pass
+    if [ "${KIQ_KRAFT_FIRST_INIT:-false}" = "true" ]; then
+        kiq_env_finalize_manifest "$lifecycle_daemon_id" "$KRAFT_CLUSTER_ID" "initializing" || fail_stage "$CURRENT_STAGE" "Failed to record verified Cluster ID in environment manifest"
+    fi
     kiq_log_ok "All 6 KRaft volumes verified with consistent cluster.id and node.id"
+
+    if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+        CURRENT_STAGE="10b.acl_bootstrap"
+        kiq_log_info "[Stage 10b] Idempotently provisioning SCRAM-SHA-512 principals and StandardAuthorizer ACLs..."
+        "${SCRIPT_DIR}/acl-bootstrap.sh" --apply || fail_stage "$CURRENT_STAGE" "Secure principal/ACL provisioning failed"
+        kiq_log_ok "SCRAM principals and least-privilege ACLs provisioned"
+    fi
 
     CURRENT_STAGE="11.strict_health"
     kiq_log_info "[Stage 11] Running strict KRaft cluster health qualification..."
@@ -448,6 +496,10 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     fi
     kiq_log_ok "End-to-end readiness probe passed"
 
+    # R03: Finalize environment manifest state=initialized ONLY after ALL security bootstrap,
+    # ACL provisioning, strict health, and end-to-end readiness verification succeed.
+    kiq_env_finalize_manifest "$lifecycle_daemon_id" "$ESTABLISHED_CLUSTER_ID" "initialized" || fail_stage "$CURRENT_STAGE" "Failed to finalize environment manifest as initialized"
+
     CURRENT_STAGE="13.auxiliary_services"
     if [ "$CORE_ONLY" = "false" ]; then
         kiq_log_info "[Stage 13] Starting optional auxiliary services (kafka-ui, jmx-exporter)..."
@@ -464,7 +516,10 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
     printf "\n%b=== KRaft Cluster Ready (Project: %s) ===%b\n\n" "$KIQ_GREEN" "$COMPOSE_PROJECT_NAME" "$KIQ_NC"
     kiq_print_context_summary
     printf "\nEffective Endpoints:\n"
-    printf "  Kafka External (PLAINTEXT): %s:%s, %s:%s, %s:%s (host bind: %s)\n" \
+    local_proto="PLAINTEXT"
+    [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ] && local_proto="SASL_SSL"
+    printf "  Kafka External (%s): %s:%s, %s:%s, %s:%s (host bind: %s)\n" \
+        "$local_proto" \
         "$EXTERNAL_KAFKA_1_HOST" "$EXTERNAL_KAFKA_1_PORT" \
         "$EXTERNAL_KAFKA_2_HOST" "$EXTERNAL_KAFKA_2_PORT" \
         "$EXTERNAL_KAFKA_3_HOST" "$EXTERNAL_KAFKA_3_PORT" \

@@ -1,12 +1,12 @@
-# Kafka Cluster Infrastructure (KIQ-PR01 & KIQ-PR02)
+# Kafka Cluster Infrastructure (KIQ-PR01, KIQ-PR02 & KIQ-PR03)
 
-> **Qualification Scope:** Isolated development and integration-test Apache Kafka infrastructure supporting two independent, explicitly selected runtimes:
-> - **Modern KRaft Runtime (`KAFKA_RUNTIME=kraft`):** Confluent Platform `8.2.5` (Apache Kafka `4.2`, Java 17+, 3 dedicated controllers + 3 dedicated brokers, static 3-voter quorum).
-> - **Legacy ZooKeeper Runtime (`KAFKA_RUNTIME=zookeeper`, default):** Confluent Platform `7.5.0` (3 ZooKeeper nodes + 3 Kafka brokers; preserved unchanged for backward compatibility and existing data safety).
+> **Qualification Scope:** Multi-environment Apache Kafka infrastructure supporting isolated development, integration, performance, and resilience-lab deployments across two explicitly selected runtimes:
+> - **Modern KRaft Runtime (`KAFKA_RUNTIME=kraft`):** Confluent Platform `8.2.5` (Apache Kafka `4.2`, Java 17+, 3 dedicated controllers + 3 dedicated brokers, static 3-voter quorum). Supports both `PLAINTEXT` (`local-dev`) and hardened **`SASL_SSL` (`CONTROLLER:SSL` mTLS + `SCRAM-SHA-512` + `StandardAuthorizer` deny-by-default)** via `docker-compose.kraft.security.yml`.
+> - **Legacy ZooKeeper Runtime (`KAFKA_RUNTIME=zookeeper`, default):** Confluent Platform `7.5.0` (3 ZooKeeper nodes + 3 Kafka brokers; preserved unchanged for backward compatibility and existing data safety; rejects unsupported `sasl_ssl` rather than silently downgrading).
 >
 > **Architecture & Security Notices:**
-> - **Single Failure Domain:** Running all containers on a single Docker host is suitable for development, integration testing, and controlled lab qualification — **not** production high availability.
-> - **PLAINTEXT Only:** Listeners currently use unencrypted, unauthenticated **PLAINTEXT** bound to `127.0.0.1` by default. Restrict any non-loopback exposure to trusted private networks only. Full TLS/SASL/ACL security and environment isolation belong to **KIQ-PR03**.
+> - **Single Failure Domain:** Running all containers on a single Docker host is suitable for development, integration testing, and controlled lab qualification — **not** production high availability or physical resource isolation.
+> - **Security Modes:** Named `integration`, `resilience-lab`, and `performance` environments default to `KAFKA_SECURITY_MODE=sasl_ssl` (zero `PLAINTEXT` listeners, zero unauthenticated JMX host ports, optional unsecured auxiliary UI/exporter excluded by default). Omitted `ENVIRONMENT` and `local-dev` preserve loopback `127.0.0.1` `PLAINTEXT` defaults for trusted local development.
 > - **No Automatic Migration:** Legacy ZooKeeper and modern KRaft deployments use independent project identities, subnets, and persistent volumes. Cross-mode operations fail closed and never migrate, adopt, or mutate foreign-mode data.
 
 ---
@@ -41,7 +41,7 @@
 
 ### Deferred Work Packages
 
-Static 3-voter KRaft membership is fixed for PR02. Full TLS/SASL/ACL and multi-environment isolation (**PR03**), observability stacks (**PR04**), administrator toolkit (**PR05**), continuous workload/integrity engine (**PR06**), fault injection & chaos scenarios (**PR07–PR09**), performance qualification (**PR10**), and disaster recovery runbooks (**PR11–PR12**) remain strictly outside PR02 scope.
+Phase I (**PR01** Runtime Hardening, **PR02** Dedicated KRaft, **PR03** Environment Isolation & Security) establishes the infrastructure foundation. Observability stacks (**PR04**), administrator toolkit (**PR05**), continuous workload/integrity engine (**PR06**), fault injection & chaos scenarios (**PR07–PR09**), performance qualification (**PR10**), and disaster recovery runbooks (**PR11–PR12**) remain deferred to Phase II–IV.
 
 ---
 
@@ -67,24 +67,60 @@ Static 3-voter KRaft membership is fixed for PR02. Full TLS/SASL/ACL and multi-e
 All runtime scripts resolve configuration through `scripts/lib/runtime.sh` without executing `.env` files as shell code and enforce an explicit configuration-key allowlist (`KIQ_SUPPORTED_CONFIG_KEYS`).
 
 **Precedence (highest to lowest):**
-1. Explicit process environment variables (e.g., `KAFKA_RUNTIME=kraft KAFKA_HEAP_SIZE=2G KAFKA_MEMORY_LIMIT=4G make start`)
+1. Explicit process environment variables (e.g., `ENVIRONMENT=integration PROFILE=integration make start`)
 2. Explicit environment file (`ENV_FILE=/path/to/custom.env`)
-3. Named resource preset (`PROFILE=local-dev|integration|performance|legacy-8g`)
-4. Repository root `.env` (non-secret local defaults; see `.env.example`)
-5. Fallback defaults in `docker-compose.yml` / `docker-compose.kraft.yml`
+3. Named environment preset (`ENVIRONMENT=local-dev|integration|resilience-lab|performance` -> `config/environments/<ENVIRONMENT>.env`)
+4. Named resource preset (`PROFILE=local-dev|integration|performance|legacy-8g` -> `config/profiles/<PROFILE>.env`)
+5. Repository root `.env` (non-secret local defaults; see `.env.example`)
+6. Fallback defaults in `docker-compose.yml` / `docker-compose.kraft.yml` / `docker-compose.kraft.security.yml`
 
-When `KAFKA_RUNTIME=kraft` is selected without explicit `COMPOSE_PROJECT_NAME` or `SUBNET` overrides in the shell or `ENV_FILE`, the runtime automatically selects `KRAFT_COMPOSE_PROJECT_NAME=kafka-kraft-cluster`, `KRAFT_KAFKA_VERSION=8.2.5`, and `KRAFT_SUBNET=172.26.0.0/16` so legacy `.env` values cannot collide with or downgrade a KRaft deployment.
+### Independent Reference Environments (`ENVIRONMENT`)
+
+| Environment | Default Runtime | Default Security | Fault Policy | Project | Subnet | Broker Ports |
+|---|---|---|---|---|---|---|
+| `local-dev` | `zookeeper` / `kraft` | `plaintext` | `deny` | `kiq-local-dev` | `172.26.0.0/16` | `9092–9094` |
+| `integration` | `kraft` | `sasl_ssl` | `deny` | `kiq-integration` | `172.27.0.0/16` | `19092–19094` |
+| `resilience-lab` | `kraft` | `sasl_ssl` | `allow_authorized` | `kiq-resilience-lab` | `172.28.0.0/16` | `29092–29094` |
+| `performance` | `kraft` | `sasl_ssl` | `deny` | `kiq-performance` | `172.29.0.0/16` | `39092–39094` |
+
+Each environment persists a non-secret manifest under `${KIQ_STATE_DIR:-~/.kiq}/environments/<daemon_id>/<project>.json` preventing silent relabeling (`integration` -> `resilience-lab`), security downgrades (`sasl_ssl` -> `plaintext`), or cross-environment subnet/port/volume collisions.
 
 Verify effective rendered configuration at any time:
 ```bash
 KAFKA_RUNTIME=zookeeper make validate
 KAFKA_RUNTIME=kraft make validate
-KAFKA_RUNTIME=kraft ./scripts/compose.sh config --format json
+ENVIRONMENT=integration make validate
+ENVIRONMENT=resilience-lab make validate
 ```
 
 ---
 
-## Quick Start (Modern KRaft Runtime)
+## Quick Start (Secure KRaft Environments — PR03)
+
+```bash
+# 1. Generate/verify environment-scoped CA, per-node TLS certs, PKCS12 stores & SCRAM bootstrap
+ENVIRONMENT=integration make security-bootstrap
+ENVIRONMENT=integration make security-validate
+
+# 2. Preflight & start isolated secure KRaft cluster (CONTROLLER:SSL mTLS + SASL_SSL + StandardAuthorizer)
+ENVIRONMENT=integration make preflight
+ENVIRONMENT=integration make start
+
+# 3. Provision least-privilege SCRAM-SHA-512 principals and StandardAuthorizer ACLs idempotently
+ENVIRONMENT=integration make acl-bootstrap
+
+# 4. Run secure health, quorum, and readiness checks
+ENVIRONMENT=integration make health
+ENVIRONMENT=integration make quorum
+ENVIRONMENT=integration make readiness
+
+# 5. Evaluate fail-closed fault-admission boundary (DENY by default; ALLOW only for verified resilience-lab)
+ENVIRONMENT=resilience-lab make admission OPERATION=broker-stop AUTHORIZE_LAB="kiq-resilience-lab:<cluster-id>"
+```
+
+See `config/security/principals.example.yml` and `config/security/client-integration-example.properties` for declarative principal namespaces and generic `SASL_SSL` client integration.
+
+## Quick Start (Modern KRaft Runtime — PLAINTEXT Local Dev)
 
 ```bash
 # 1. Run KRaft resource, port, network, and authoritative Docker storage preflight
@@ -153,28 +189,31 @@ KAFKA_RUNTIME=kraft ./scripts/readiness-probe.sh --mode external \
 ## Automated Testing & Qualification
 
 ```bash
-# Run all local non-destructive test tiers (T0 Static + T1 Unit 185 tests + T2 Effective Config 27 tests)
+# Run all local non-destructive test tiers (T0 Static + T1 Unit 307 tests + T2 Effective Config 43 tests)
 make test-local
 
 # Or individually:
-make test-static              # T0: git diff --check, bash -n (21 scripts), both compose configs, optional shellcheck
-make test-unit                # T1: PR01 (98) + PR02 KRaft (24) + FIX01 (36) + FIX02/Closure (27) = 185 mocked unit tests
-make test-config              # T2: Legacy CT01-CT12 (12 tests) + KRaft KC01-KC15 (15 tests) = 27 effective config tests
+make test-static              # T0: git diff --check, bash -n (32 scripts), 3 compose layers, secret hygiene, optional shellcheck
+make test-unit                # T1: PR01 (98) + PR02 (87) + PR03 EU (30) + FIX01 (45) + FIX02 (32) + Final Closure (15) = 307 mocked unit tests
+make test-config              # T2: Legacy CT01-CT12 (12) + KRaft KC01-KC15 (15) + PR03 EC01-EC16 (16) = 43 effective config tests
 
 # Run real Docker runtime qualification against strictly disposable test projects:
-make test-integration-kraft   # T3/T4: Modern KRaft KI01-KI20, KN01-KN05 (includes real tx & controller/broker recovery)
-make test-integration-legacy  # T5: Legacy ZooKeeper IT01-IT17, NET01-NET04
+make test-integration-isolation  # T3: Dual-environment simultaneous isolation (EI01-EI10)
+make test-integration-security   # T4: Live TLS/SASL_SSL/SCRAM/ACL/admission security (ES01-ES18)
+make test-integration-kraft      # T5: Modern KRaft KI01-KI20, KN01-KN05
+make test-integration-legacy     # T5: Legacy ZooKeeper IT01-IT17, NET01-NET04
 ```
 
-> **Note on historical reports:** `TEST_RESULTS.md`, `STRESS_TEST_SUMMARY.md`, and `stress-test/test-results/STRESS_TEST_REPORT.md` are **historical baselines** from prior commits and do not constitute KIQ-PR01 or KIQ-PR02 qualification evidence.
+> **Note on historical reports:** `TEST_RESULTS.md`, `STRESS_TEST_SUMMARY.md`, and `stress-test/test-results/STRESS_TEST_REPORT.md` are **historical baselines** from prior commits and do not constitute KIQ Phase I qualification evidence.
 
 ---
 
 ## Documentation Index
 
-- **[docs/engineering/kiq/KIQ_PR02_ARCHITECTURE.md](docs/engineering/kiq/KIQ_PR02_ARCHITECTURE.md)** — KIQ-PR02 dedicated KRaft architecture, compatibility matrix, storage safety, and limitations.
-- **[docs/engineering/kiq/KIQ_PR02_IMPLEMENTATION_REPORT.md](docs/engineering/kiq/KIQ_PR02_IMPLEMENTATION_REPORT.md)** — KIQ-PR02 implementation details, K01–K12 & WP02.1–WP02.10 traceability, and configuration contract.
-- **[docs/engineering/kiq/KIQ_PR02_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_PR02_QUALIFICATION_REPORT.md)** — KIQ-PR02 test execution summary, AC02-01–AC02-38 traceability, and live runtime evidence.
+- **[docs/engineering/kiq/KIQ_GATE01_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_GATE01_QUALIFICATION_REPORT.md)** — Phase I GATE-01 qualification status (`GATE_01_QUALIFICATION_PENDING`), unmet live criteria, and qualification VM runbook.
+- **[docs/engineering/kiq/KIQ_PR03_ARCHITECTURE.md](docs/engineering/kiq/KIQ_PR03_ARCHITECTURE.md)** — KIQ-PR03 multi-environment isolation, TLS/SASL_SSL/SCRAM/ACL security, secret lifecycle, and lab admission architecture.
+- **[docs/engineering/kiq/KIQ_PR03_IMPLEMENTATION_REPORT.md](docs/engineering/kiq/KIQ_PR03_IMPLEMENTATION_REPORT.md)**, **[KIQ_PR03_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_PR03_QUALIFICATION_REPORT.md)**, **[KIQ_PR03_REVIEW_FIX_REPORT.md](docs/engineering/kiq/KIQ_PR03_REVIEW_FIX_REPORT.md)** & **[KIQ_PR03_REVIEW_FIX02_REPORT.md](docs/engineering/kiq/KIQ_PR03_REVIEW_FIX02_REPORT.md)** — KIQ-PR03 implementation traceability (`E01`–`E12`, `WP03.1`–`WP03.10`, `D01`–`D04`), FIX01 (`R01`–`R09`), FIX02 (`R10`–`R15`), and verbatim `AC03-01`–`AC03-44` qualification evidence.
+- **[docs/engineering/kiq/KIQ_PR02_ARCHITECTURE.md](docs/engineering/kiq/KIQ_PR02_ARCHITECTURE.md)**, **[KIQ_PR02_IMPLEMENTATION_REPORT.md](docs/engineering/kiq/KIQ_PR02_IMPLEMENTATION_REPORT.md)** & **[KIQ_PR02_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_PR02_QUALIFICATION_REPORT.md)** — Preserved KIQ-PR02 KRaft reports.
 - **[docs/engineering/kiq/KIQ_PR01_IMPLEMENTATION_REPORT.md](docs/engineering/kiq/KIQ_PR01_IMPLEMENTATION_REPORT.md)** & **[KIQ_PR01_QUALIFICATION_REPORT.md](docs/engineering/kiq/KIQ_PR01_QUALIFICATION_REPORT.md)** — Preserved KIQ-PR01 baseline reports.
 - **[USER-GUIDE.md](USER-GUIDE.md)** & **[DEVELOPER-GUIDE-COMPLETE.md](DEVELOPER-GUIDE-COMPLETE.md)** — Operator workflows and client integration guide.
 - **`archived-docs/`** — Historical legacy documentation (archival reference only).

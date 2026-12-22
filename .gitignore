@@ -44,3 +44,16 @@ stress-test/test-results/*.png
 tests/.tmp/
 tests/artifacts/
 .pytest_cache/
+
+# Generated TLS certificates, keystores, and runtime secrets (KIQ-PR03 — NEVER commit)
+.kiq-secrets/
+secrets/
+*.key
+*.pem
+*.p12
+*.jks
+*.srl
+*_creds
+*jaas*.conf
+!config/security/client-integration-example.properties
+!config/security/principals.example.yml

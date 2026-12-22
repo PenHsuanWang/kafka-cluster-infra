@@ -18,6 +18,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/runtime.sh
 . "${SCRIPT_DIR}/lib/runtime.sh"
+# shellcheck source=scripts/lib/security.sh
+. "${SCRIPT_DIR}/lib/security.sh"
 
 OUTPUT_JSON=false
 QUIET_MODE=false
@@ -240,6 +242,25 @@ if ! id_err="$(kiq_verify_project_identity 2>&1)"; then
     emit_and_exit
 fi
 
+# Secure mode client configuration (WP03.8, EU26): fail closed if required security
+# material is absent — NEVER silently downgrade to anonymous PLAINTEXT!
+CTRL_CMD_CONFIG_ARGS=()
+BROKER_CMD_CONFIG_ARGS=()
+if [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ]; then
+    if ! hc_did="$(kiq_get_docker_daemon_id 2>&1)"; then
+        set_severity "UNKNOWN" "Secure health check failed (no PLAINTEXT downgrade): cannot query Docker daemon identity (${hc_did})"
+        emit_and_exit
+    fi
+    KIQ_ENV_SECRETS_DIR="$(kiq_sec_env_secrets_dir "$hc_did" "$COMPOSE_PROJECT_NAME")"
+    export KIQ_ENV_SECRETS_DIR
+    if ! sec_err="$(kiq_sec_validate_environment_security "$KIQ_ENV_SECRETS_DIR" "$hc_did" "$COMPOSE_PROJECT_NAME" 2>&1)"; then
+        set_severity "UNKNOWN" "Secure health check aborted (no PLAINTEXT downgrade): security material validation failed (${sec_err})"
+        emit_and_exit
+    fi
+    CTRL_CMD_CONFIG_ARGS=(--command-config /etc/kafka/secrets/controller-admin.properties)
+    BROKER_CMD_CONFIG_ARGS=(--command-config /etc/kafka/secrets/broker-admin.properties)
+fi
+
 info_print "${KIQ_BLUE}=== KIQ Cluster Health Qualification (runtime: ${KAFKA_RUNTIME}, project: ${COMPOSE_PROJECT_NAME}) ===${KIQ_NC}"
 
 # ------------------------------------------------------------------------------
@@ -332,8 +353,10 @@ if [ "$KAFKA_RUNTIME" = "kraft" ]; then
         fi
 
         q_out=""
+        ctrl_ep="localhost:9093"
+        [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ] && ctrl_ep="${svc}:9093"
         if ! q_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$svc" \
-            kafka-metadata-quorum --bootstrap-controller "localhost:9093" describe --status 2>&1)"; then
+            kafka-metadata-quorum --bootstrap-controller "$ctrl_ep" ${CTRL_CMD_CONFIG_ARGS[@]+"${CTRL_CMD_CONFIG_ARGS[@]}"} describe --status 2>&1)"; then
             CTRL_DIAG_ERRORS=$((CTRL_DIAG_ERRORS + 1))
             CTRL_ROWS="${CTRL_ROWS}${svc}"$'\t'"${nid}"$'\t'"false"$'\t'""$'\t'""$'\t'""$'\t'"quorum status query failed"$'\n'
             info_print "  ${KIQ_RED}✗ ${svc} (id=${nid}): kafka-metadata-quorum describe --status failed${KIQ_NC}"
@@ -436,8 +459,10 @@ print("|".join([cid, str(leader), epoch_s, hwm_s, lag_s, lag_ms_s, " ".join(str(
     # 2 Follower rows, no duplicates, no unexpected voter IDs, and strict numeric Lag/LogEndOffset.
     if [ -n "$ACTIVE_CTRL" ]; then
         repl_out=""
+        active_ctrl_ep="localhost:9093"
+        [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ] && active_ctrl_ep="${ACTIVE_CTRL}:9093"
         if repl_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_CTRL" \
-            kafka-metadata-quorum --bootstrap-controller "localhost:9093" describe --replication 2>&1)"; then
+            kafka-metadata-quorum --bootstrap-controller "$active_ctrl_ep" ${CTRL_CMD_CONFIG_ARGS[@]+"${CTRL_CMD_CONFIG_ARGS[@]}"} describe --replication 2>&1)"; then
             repl_parsed=""
             if repl_parsed="$(python3 -c '
 import re, sys
@@ -699,8 +724,10 @@ for i in 1 2 3; do
     fi
 
     api_out=""
+    brk_ep="localhost:${port}"
+    [ "${KAFKA_SECURITY_MODE:-plaintext}" = "sasl_ssl" ] && brk_ep="${svc}:${port}"
     if ! api_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$svc" \
-        kafka-broker-api-versions --bootstrap-server "localhost:${port}" 2>&1)"; then
+        kafka-broker-api-versions --bootstrap-server "$brk_ep" ${BROKER_CMD_CONFIG_ARGS[@]+"${BROKER_CMD_CONFIG_ARGS[@]}"} 2>&1)"; then
         BROKER_ROWS="${BROKER_ROWS}${svc}"$'\t'"${i}"$'\t'"false"$'\t'""$'\t'""$'\t'"api-versions query failed"$'\n'
         info_print "  ${KIQ_RED}✗ ${svc} (id=${i}): kafka-broker-api-versions failed${KIQ_NC}"
         continue
@@ -748,7 +775,7 @@ print(" ".join(str(x) for x in sorted(ids)))
     cid_out=""
     broker_cid=""
     if cid_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$svc" \
-        kafka-cluster cluster-id --bootstrap-server "localhost:${port}" 2>&1)"; then
+        kafka-cluster cluster-id --bootstrap-server "$brk_ep" ${BROKER_CMD_CONFIG_ARGS[@]+"${BROKER_CMD_CONFIG_ARGS[@]}"} 2>&1)"; then
         if printf "%s\n" "$cid_out" | grep -Eq '\b(ERROR|Exception|Timed out|Error while executing)\b'; then
             broker_cid=""
         else
@@ -813,7 +840,7 @@ else
     # 1. Topic list
     topics_out=""
     if topics_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-topics --list --bootstrap-server "$BOOTSTRAP_INTERNAL" 2>&1)" && ! output_has_kafka_error "$topics_out"; then
+        kafka-topics --list --bootstrap-server "$BOOTSTRAP_INTERNAL" ${BROKER_CMD_CONFIG_ARGS[@]+"${BROKER_CMD_CONFIG_ARGS[@]}"} 2>&1)" && ! output_has_kafka_error "$topics_out"; then
         TOPIC_COUNT="$(printf "%s\n" "$topics_out" | awk 'NF{c++} END{print c+0}')"
     else
         part_err=1
@@ -823,7 +850,7 @@ else
     # 2. Under-replicated partitions
     urp_out=""
     if urp_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --under-replicated-partitions 2>&1)" && ! output_has_kafka_error "$urp_out"; then
+        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" ${BROKER_CMD_CONFIG_ARGS[@]+"${BROKER_CMD_CONFIG_ARGS[@]}"} --under-replicated-partitions 2>&1)" && ! output_has_kafka_error "$urp_out"; then
         URP_COUNT="$(printf "%s\n" "$urp_out" | awk '/Partition:/{c++} END{print c+0}')"
     else
         part_err=1
@@ -833,7 +860,7 @@ else
     # 3. Unavailable (offline / leaderless) partitions
     offline_out=""
     if offline_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --unavailable-partitions 2>&1)" && ! output_has_kafka_error "$offline_out"; then
+        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" ${BROKER_CMD_CONFIG_ARGS[@]+"${BROKER_CMD_CONFIG_ARGS[@]}"} --unavailable-partitions 2>&1)" && ! output_has_kafka_error "$offline_out"; then
         OFFLINE_COUNT="$(printf "%s\n" "$offline_out" | awk '/Partition:/{c++} END{print c+0}')"
     else
         part_err=1
@@ -843,7 +870,7 @@ else
     # 4. Under-min-ISR partitions
     under_isr_out=""
     if under_isr_out="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" --under-min-isr-partitions 2>&1)" && ! output_has_kafka_error "$under_isr_out"; then
+        kafka-topics --describe --bootstrap-server "$BOOTSTRAP_INTERNAL" ${BROKER_CMD_CONFIG_ARGS[@]+"${BROKER_CMD_CONFIG_ARGS[@]}"} --under-min-isr-partitions 2>&1)" && ! output_has_kafka_error "$under_isr_out"; then
         UNDER_MIN_ISR_COUNT="$(printf "%s\n" "$under_isr_out" | awk '/Partition:/{c++} END{print c+0}')"
     else
         part_err=1
@@ -853,7 +880,7 @@ else
     # 5. Consumer groups (uses CONSUMER_GROUP_LIST, never reserved Bash GROUPS variable)
     CONSUMER_GROUP_LIST=""
     if CONSUMER_GROUP_LIST="$(kiq_compose_timeout "$COMMAND_TIMEOUT_SECONDS" exec -T "$ACTIVE_BROKER" \
-        kafka-consumer-groups --list --bootstrap-server "$BOOTSTRAP_INTERNAL" 2>&1)"; then
+        kafka-consumer-groups --list --bootstrap-server "$BOOTSTRAP_INTERNAL" ${BROKER_CMD_CONFIG_ARGS[@]+"${BROKER_CMD_CONFIG_ARGS[@]}"} 2>&1)"; then
         CONSUMER_GROUP_COUNT="$(printf "%s\n" "$CONSUMER_GROUP_LIST" | awk 'NF{c++} END{print c+0}')"
     else
         CONSUMER_GROUP_COUNT="null"

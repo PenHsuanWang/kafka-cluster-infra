@@ -112,16 +112,20 @@ if [ "$SUBCMD" != "config" ] && [ "$SUBCMD" != "version" ]; then
 fi
 
 exec_compose() {
+    local -a file_args=("-f" "$KIQ_COMPOSE_FILE")
+    if [ -n "${KIQ_SECURITY_COMPOSE_FILE:-}" ]; then
+        file_args+=("-f" "$KIQ_SECURITY_COMPOSE_FILE")
+    fi
     if [ "$KIQ_COMPOSE_MODE" = "plugin" ]; then
         if [ -n "${DOCKER_CONTEXT:-}" ]; then
             exec "$KIQ_DOCKER_BIN" --context "$DOCKER_CONTEXT" compose \
-                -f "$KIQ_COMPOSE_FILE" \
+                "${file_args[@]}" \
                 --project-directory "$KIQ_REPO_ROOT" \
                 -p "$COMPOSE_PROJECT_NAME" \
                 "$@"
         else
             exec "$KIQ_DOCKER_BIN" compose \
-                -f "$KIQ_COMPOSE_FILE" \
+                "${file_args[@]}" \
                 --project-directory "$KIQ_REPO_ROOT" \
                 -p "$COMPOSE_PROJECT_NAME" \
                 "$@"
@@ -132,7 +136,7 @@ exec_compose() {
             export DOCKER_CONTEXT="$DOCKER_CONTEXT"
         fi
         exec "$KIQ_LEGACY_COMPOSE_BIN" \
-            -f "$KIQ_COMPOSE_FILE" \
+            "${file_args[@]}" \
             --project-directory "$KIQ_REPO_ROOT" \
             -p "$COMPOSE_PROJECT_NAME" \
             "$@"

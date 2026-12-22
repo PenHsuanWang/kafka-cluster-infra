@@ -67,7 +67,7 @@
 ## 5. Re-Audited Acceptance Criteria (AC02-01 through AC02-38)
 
 All lifecycle, ownership, storage, and qualification criteria were re-audited after `R09`–`R12`:
-- **PASS (`24 / 38`):** `AC02-01`–`AC02-12`, `AC02-15`, `AC02-16`, `AC02-20`, `AC02-21`, `AC02-30`, `AC02-32`–`AC02-38` (now backed by `R09` Compose allowlist, `R10` shared lifecycle lock & pre-mutation identity verification, `R11` fail-closed marker persistence & ordered shutdown, and `182/182` `T1` + `27/27` `T2`).
+- **PASS (`24 / 38`):** `AC02-01`–`AC02-12`, `AC02-15`, `AC02-16`, `AC02-20`, `AC02-21`, `AC02-30`, `AC02-32`–`AC02-38` (now backed by `R09` Compose allowlist, `R10` shared lifecycle lock & pre-mutation identity verification, `R11` fail-closed marker persistence & ordered shutdown, `F01`–`F02` closure, and `185/185` `T1` + `27/27` `T2`).
 - **BLOCKED (`14 / 38`):** `AC02-13`, `AC02-14`, `AC02-17`, `AC02-18`, `AC02-19`, `AC02-22`, `AC02-23`, `AC02-24` (offset check strengthened via `R12` `KRF2_R12_1`–`KRF2_R12_5`; live execution still blocked by disk), `AC02-25`, `AC02-26`, `AC02-27`, `AC02-28`, `AC02-29`, `AC02-31` (live disposable KRaft purge still blocked by disk).
 - **FAIL (`0 / 38`):** None.
 
